@@ -247,6 +247,91 @@ step1_data_preparation() {
 }
 
 #===============================================================================
+# 步骤1b: GFS 数据准备 (当 WRF_DATA_SOURCE=gfs 时替代 step1)
+# 从 NOMADS 下载 GFS 0.25° 分析/预报数据
+#===============================================================================
+step1_gfs_data_preparation() {
+    log_step "步骤1 (GFS): 从 NOMADS 下载 GFS 分析/预报数据"
+
+    local gfs_dir="${USER_HOME}/Data/GFS"
+    mkdir -p "$gfs_dir"
+
+    # 确定 GFS cycle (取开始时间之前最近的 00/06/12/18Z)
+    local sim_year=${START_YEAR}
+    local sim_month=${START_MONTH}
+    local sim_day=${START_DAY}
+    local sim_hour=${START_HOUR}
+
+    # GFS cycle 每天 4 个: 00, 06, 12, 18
+    local cycle_hours=(00 06 12 18)
+    local gfs_hour="00"
+    for ch in 18 12 06 00; do
+        if [ "${sim_hour}" -ge "${ch}" ]; then
+            gfs_hour="${ch}"
+            break
+        fi
+    done
+    # 格式化 cycle 为 2 位，不足 2 位前面补 0
+    gfs_hour=$(printf "%02d" $gfs_hour)
+    local gfs_date="${sim_year}${sim_month}${sim_day}"
+
+    log_info "GFS Cycle: ${gfs_date}/${gfs_hour}Z"
+
+    # 计算需要的 forecast hours (从开始到结束)
+    local total_hours=$(( (END_EPOCH - START_EPOCH) / 3600 ))
+    if [ "${total_hours}" -lt 0 ]; then total_hours=$((total_hours + 24)); fi
+    # 分析场(f000) + 每 3 小时预报
+    local max_fhour=$(( total_hours + 6 ))  # 多下一些做缓冲
+
+    # 计算经纬度范围 (区域中心 ± 约 3 度确保覆盖)
+    local LAT_MIN LT_MAX LON_MIN LON_MAX
+    LAT_MIN=$(echo "${REF_LAT} - 3" | bc 2>/dev/null || echo "$((REF_LAT - 3))")
+    LAT_MAX=$(echo "${REF_LAT} + 3" | bc 2>/dev/null || echo "$((REF_LAT + 3))")
+    LON_MIN=$(echo "${REF_LON} - 3" | bc 2>/dev/null || echo "$((REF_LON - 3))")
+    LON_MAX=$(echo "${REF_LON} + 3" | bc 2>/dev/null || echo "$((REF_LON + 3))")
+
+    log_info "下载区域: lat ${LAT_MIN}-${LAT_MAX}, lon ${LON_MIN}-${LON_MAX}"
+
+    # 下载 GFS 数据 (使用 NOMADS 过滤器，服务器端子区域裁剪)
+    local downloaded=0
+    for fhour in $(seq 0 3 ${max_fhour}); do
+        local fh=$(printf "%03d" $fhour)
+        local outfile="${gfs_dir}/gfs.t${gfs_hour}z.pgrb2.0p25.f${fh}"
+        if [ -f "$outfile" ] && [ -s "$outfile" ]; then
+            log_info "  已存在: f${fh}"
+            ((downloaded++))
+            continue
+        fi
+        # NOMADS 下载 URL (子区域裁剪)
+        local url="https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
+        url="${url}?file=gfs.t${gfs_hour}z.pgrb2.0p25.f${fh}"
+        url="${url}&subregion=&leftlon=${LON_MIN}&rightlon=${LON_MAX}"
+        url="${url}&toplat=${LAT_MAX}&bottomlat=${LAT_MIN}"
+        url="${url}&dir=%2Fgfs.${gfs_date}%2F${gfs_hour}%2Fatmos"
+
+        log_info "  下载: f${fh} ..."
+        if wget -q --timeout=30 -O "$outfile" "$url" 2>/dev/null; then
+            if [ -s "$outfile" ]; then
+                log_info "    ✓ f${fh} ($(du -h "$outfile" | cut -f1))"
+                ((downloaded++))
+            else
+                log_warn "    ✗ f${fh} 文件为空，跳过"
+                rm -f "$outfile"
+            fi
+        else
+            log_warn "    ✗ f${fh} 下载失败，跳过"
+            rm -f "$outfile"
+        fi
+    done
+
+    log_info "GFS 数据准备完成: 共 ${downloaded} 个文件 → ${gfs_dir}/"
+
+    # 链接到当前工作目录
+    ln -sf ${gfs_dir}/gfs.t${gfs_hour}z.pgrb2.0p25.f* . 2>/dev/null
+    log_info "GFS 文件已链接到当前工作目录"
+}
+
+#===============================================================================
 # 步骤2: 环境搭建
 # 创建带时间特征命名的 WRF/WPS 工作目录
 #===============================================================================
@@ -365,7 +450,7 @@ step3_wps_processing() {
     cat > namelist.wps << WPS_EOF
 &share
  wrf_core             = 'ARW'
- max_dom              = 2
+ max_dom              = ${WRF_MAX_DOM:-2}
  start_date           = '${START_YEAR}-${START_MONTH}-${START_DAY}_${START_HOUR}:00:00', '${START_YEAR}-${START_MONTH}-${START_DAY}_${START_HOUR}:00:00'
  end_date             = '${END_YEAR}-${END_MONTH}-${END_DAY}_${END_HOUR}:00:00', '${END_YEAR}-${END_MONTH}-${END_DAY}_${END_HOUR}:00:00'
  interval_seconds     = 21600
@@ -375,14 +460,14 @@ step3_wps_processing() {
 
 &geogrid
  parent_id            = 1, 1
- parent_grid_ratio    = 1, 3
- i_parent_start       = 1, 6
- j_parent_start       = 1, 6
- e_we                 = 21, 31
- e_sn                 = 19, 25
+ parent_grid_ratio    = 1, ${WRF_PARENT_GRID_RATIO:-3}
+ i_parent_start       = 1, ${WRF_I_PARENT_START:-6}
+ j_parent_start       = 1, ${WRF_J_PARENT_START:-6}
+ e_we                 = ${WRF_E_WE_D01:-21}, ${WRF_E_WE_D02:-31}
+ e_sn                 = ${WRF_E_SN_D01:-19}, ${WRF_E_SN_D02:-25}
  geog_data_res        = 'default', 'default'
- dx                   = 9000
- dy                   = 9000
+ dx                   = ${WRF_DX_D01:-9000}
+ dy                   = ${WRF_DY_D01:-9000}
  map_proj             = 'lambert'
  ref_lat              = ${REF_LAT}
  ref_lon              = ${REF_LON}
@@ -462,9 +547,17 @@ WPS_EOF
     log_info "当前目录中的GRIB文件:"
     ls -lh *.grb* *.grib* *.nc 2>/dev/null | head -10
 
-    # 3.3 设置Vtable
+    # 3.3 设置Vtable (根据数据源选择)
     log_info "设置Vtable链接..."
-    if [ -f "ungrib/Variable_Tables/Vtable.ERA-interim.pl" ]; then
+    if [ "${WRF_DATA_SOURCE:-era5}" = "gfs" ]; then
+        if [ -f "ungrib/Variable_Tables/Vtable.GFS" ]; then
+            ln -sf ungrib/Variable_Tables/Vtable.GFS Vtable
+            log_info "Vtable设置完成 (GFS)"
+        else
+            log_warn "未找到 Vtable.GFS，回退到 ERA-interim"
+            ln -sf ungrib/Variable_Tables/Vtable.ERA-interim.pl Vtable
+        fi
+    elif [ -f "ungrib/Variable_Tables/Vtable.ERA-interim.pl" ]; then
         ln -sf ungrib/Variable_Tables/Vtable.ERA-interim.pl Vtable
         log_info "Vtable设置完成 (ERA-interim)"
     elif [ -f "ungrib/Variable_Tables/Vtable.ECMWF" ]; then
@@ -479,7 +572,7 @@ WPS_EOF
     if [ -f "link_grib.csh" ]; then
         # 只传递实际的GRIB文件，避免链接到 . 和 ..
         local grib_files=()
-        for f in *.grb *.grib *.grb2 *.grib2 *.GRB *.GRIB; do
+        for f in *.grb *.grib *.grb2 *.grib2 *.pgrb2 *.GRB *.GRIB; do
             if [ -f "$f" ]; then
                 grib_files+=("$f")
             fi
@@ -587,14 +680,31 @@ step4_wrf_running() {
     log_info "met_em文件链接完成:"
     ls -lh met_em.d0* 2>/dev/null
 
-    # 4.2 创建namelist.input配置文件
+    # 4.2 动态计算运行时长 (end - start)
+    log_info "计算运行时长..."
+    start_epoch=$(date -d "${START_YEAR}-${START_MONTH}-${START_DAY} ${START_HOUR}:00:00" +%s)
+    end_epoch=$(date -d "${END_YEAR}-${END_MONTH}-${END_DAY} ${END_HOUR}:00:00" +%s)
+    diff_seconds=$((end_epoch - start_epoch))
+    RUN_DAYS=$((diff_seconds / 86400))
+    RUN_HOURS=$(((diff_seconds % 86400) / 3600))
+    RUN_MINUTES=$(((diff_seconds % 3600) / 60))
+    RUN_SECONDS=$((diff_seconds % 60))
+    log_info "运行时长: ${RUN_DAYS}天 ${RUN_HOURS}时 ${RUN_MINUTES}分 ${RUN_SECONDS}秒 (${diff_seconds}s)"
+
+    # 4.3 动态计算 time_step (CFL: time_step ≤ 6×dx(km)，取 5×dx 更稳健)
+    WRF_DX=${WRF_DX:-9000}
+    DX_OUTER_KM=$(( ${WRF_DX} / 1000 ))
+    TIME_STEP=$((5 * DX_OUTER_KM))
+    log_info "外层分辨率: ${WRF_DX}m, time_step: ${TIME_STEP}s (5×${DX_OUTER_KM}km)"
+
+    # 4.4 创建namelist.input配置文件
     log_info "创建namelist.input配置文件..."
     cat > namelist.input << WRF_EOF
 &time_control
- run_days                            = 3,
- run_hours                           = 0,
- run_minutes                         = 0,
- run_seconds                         = 0,
+ run_days                            = ${RUN_DAYS},
+ run_hours                           = ${RUN_HOURS},
+ run_minutes                         = ${RUN_MINUTES},
+ run_seconds                         = ${RUN_SECONDS},
  start_year                          = ${START_YEAR}, ${START_YEAR},
  start_month                         = ${START_MONTH}, ${START_MONTH},
  start_day                           = ${START_DAY}, ${START_DAY},
@@ -621,44 +731,44 @@ step4_wrf_running() {
  /
 
 &domains
- time_step                           = 45,
+ time_step                           = ${TIME_STEP},
  time_step_fract_num                 = 0,
  time_step_fract_den                 = 1,
- max_dom                             = 2,
- e_we                                = 21, 31,
- e_sn                                = 19, 25,
+ max_dom                             = ${WRF_MAX_DOM:-2},
+ e_we                                = ${WRF_E_WE_D01:-21}, ${WRF_E_WE_D02:-31},
+ e_sn                                = ${WRF_E_SN_D01:-19}, ${WRF_E_SN_D02:-25},
  e_vert                              = 38, 38,
  p_top_requested                     = 5000,
- num_metgrid_levels                  = 38,
+ num_metgrid_levels                  = ${WRF_NUM_METGRID_LEVELS:-38},
  num_metgrid_soil_levels             = 4,
- dx                                  = 9000, 3000,
- dy                                  = 9000, 3000,
+ dx                                  = ${WRF_DX_D01:-9000}, ${WRF_DX_D02:-3000},
+ dy                                  = ${WRF_DY_D01:-9000}, ${WRF_DY_D02:-3000},
  grid_id                             = 1, 2,
  parent_id                           = 0, 1,
- i_parent_start                      = 1, 6,
- j_parent_start                      = 1, 6,
- parent_grid_ratio                   = 1, 3,
- parent_time_step_ratio              = 1, 3,
+ i_parent_start                      = 1, ${WRF_I_PARENT_START:-6},
+ j_parent_start                      = 1, ${WRF_J_PARENT_START:-6},
+ parent_grid_ratio                   = 1, ${WRF_PARENT_GRID_RATIO:-3},
+ parent_time_step_ratio              = 1, ${WRF_PARENT_TIME_STEP_RATIO:-3},
  feedback                            = 1,
  smooth_option                       = 0
  /
 
 &physics
- mp_physics                          = 8, 8,
- cu_physics                          = 0, 0,
- ra_lw_physics                       = 4, 4,
- ra_sw_physics                       = 4, 4,
- bl_pbl_physics                      = 1, 1,
- sf_sfclay_physics                   = 1, 1,
- sf_surface_physics                  = 2, 2,
- radt                                = 5, 5,
+ mp_physics                          = ${WRF_MP_PHYSICS:-8}, ${WRF_MP_PHYSICS:-8},
+ cu_physics                          = ${WRF_CU_PHYSICS:-0}, ${WRF_CU_PHYSICS:-0},
+ ra_lw_physics                       = ${WRF_RA_LW_PHYSICS:-4}, ${WRF_RA_LW_PHYSICS:-4},
+ ra_sw_physics                       = ${WRF_RA_SW_PHYSICS:-4}, ${WRF_RA_SW_PHYSICS:-4},
+ bl_pbl_physics                      = ${WRF_BL_PBL_PHYSICS:-1}, ${WRF_BL_PBL_PHYSICS:-1},
+ sf_sfclay_physics                   = ${WRF_SF_SFCLAY_PHYSICS:-1}, ${WRF_SF_SFCLAY_PHYSICS:-1},
+ sf_surface_physics                  = ${WRF_SF_SURFACE_PHYSICS:-2}, ${WRF_SF_SURFACE_PHYSICS:-2},
+ radt                                = ${WRF_RADT:-5}, ${WRF_RADT:-5},
  isfflx                              = 1,
  ifsnow                              = 0,
  icloud                              = 1,
  surface_input_source                = 1,
- num_soil_layers                     = 4,
- num_land_cat                        = 21,
- sf_urban_physics                    = 0, 0
+ num_soil_layers                     = ${WRF_NUM_SOIL_LAYERS:-4},
+ num_land_cat                        = ${WRF_NUM_LAND_CAT:-21},
+ sf_urban_physics                    = ${WRF_SF_URBAN_PHYSICS:-0}, ${WRF_SF_URBAN_PHYSICS:-0}
  /
 
 &dynamics
@@ -689,7 +799,7 @@ WRF_EOF
     check_status "创建namelist.input" || exit 1
     log_info "namelist.input创建完成"
 
-    # 4.3 运行real.exe
+    # 4.5 运行real.exe
     log_info "运行real.exe (生成初始和边界条件)..."
     if [ -f "./real.exe" ]; then
         ./real.exe > real.log 2>&1
@@ -715,7 +825,7 @@ WRF_EOF
         fi
     done
 
-    # 4.4 运行wrf.exe
+    # 4.6 运行wrf.exe
     log_info "运行wrf.exe (开始数值模拟)..."
     log_info "使用MPI并行，进程数: 4"
     if [ -f "./wrf.exe" ]; then
@@ -777,8 +887,18 @@ main() {
     # 记录开始时间
     local start_time=$(date +%s)
 
-    # 执行各个步骤
-    step1_data_preparation
+    # 预计算 epoch 时间戳 (GFS 下载和 run_days 计算依赖)
+    START_EPOCH=$(date -d "${START_YEAR}-${START_MONTH}-${START_DAY} ${START_HOUR}:00:00" +%s)
+    END_EPOCH=$(date -d "${END_YEAR}-${END_MONTH}-${END_DAY} ${END_HOUR}:00:00" +%s)
+
+    # 执行各个步骤 (根据数据源分发)
+    if [ "${WRF_DATA_SOURCE:-era5}" = "gfs" ]; then
+        log_info "数据源: GFS (NOMADS)"
+        step1_gfs_data_preparation
+    else
+        log_info "数据源: ERA5"
+        step1_data_preparation
+    fi
     step2_environment_setup
     step3_wps_processing
     step4_wrf_running

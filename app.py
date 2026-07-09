@@ -36,6 +36,123 @@ DEFAULT_PARAMS = {
     "ref_lon": 118.825,
 }
 
+# 物理参数方案预设
+PHYSICS_PRESETS = {
+    "默认通用": {
+        "mp_physics": 8, "cu_physics": 0,
+        "ra_lw_physics": 4, "ra_sw_physics": 4,
+        "bl_pbl_physics": 1, "sf_sfclay_physics": 1,
+        "sf_surface_physics": 2, "sf_urban_physics": 0,
+        "num_soil_layers": 4, "num_land_cat": 21, "radt": 5,
+    },
+    "热带对流": {
+        "mp_physics": 6, "cu_physics": 5,
+        "ra_lw_physics": 4, "ra_sw_physics": 4,
+        "bl_pbl_physics": 1, "sf_sfclay_physics": 1,
+        "sf_surface_physics": 2, "sf_urban_physics": 0,
+        "num_soil_layers": 4, "num_land_cat": 21, "radt": 5,
+    },
+    "冬季降雪": {
+        "mp_physics": 16, "cu_physics": 0,
+        "ra_lw_physics": 4, "ra_sw_physics": 4,
+        "bl_pbl_physics": 2, "sf_sfclay_physics": 2,
+        "sf_surface_physics": 2, "sf_urban_physics": 0,
+        "num_soil_layers": 4, "num_land_cat": 21, "radt": 5,
+    },
+    "城市热岛": {
+        "mp_physics": 8, "cu_physics": 0,
+        "ra_lw_physics": 4, "ra_sw_physics": 4,
+        "bl_pbl_physics": 7, "sf_sfclay_physics": 7,
+        "sf_surface_physics": 4, "sf_urban_physics": 1,
+        "num_soil_layers": 4, "num_land_cat": 21, "radt": 5,
+    },
+    "集合预报快速": {
+        "mp_physics": 3, "cu_physics": 1,
+        "ra_lw_physics": 1, "ra_sw_physics": 1,
+        "bl_pbl_physics": 1, "sf_sfclay_physics": 1,
+        "sf_surface_physics": 2, "sf_urban_physics": 0,
+        "num_soil_layers": 4, "num_land_cat": 21, "radt": 10,
+    },
+}
+
+# 兼容性校验规则: (条件字段, 值, 限制字段, 允许值列表)
+PHYSICS_COMPAT_RULES = [
+    ("bl_pbl_physics", 1, "sf_sfclay_physics", [1]),    # YSU → revMM5
+    ("bl_pbl_physics", 2, "sf_sfclay_physics", [2]),    # MYJ → Eta
+    ("bl_pbl_physics", 5, "sf_sfclay_physics", [5]),    # MYNN2 → MYNN
+    ("bl_pbl_physics", 6, "sf_sfclay_physics", [5]),    # MYNN3 → MYNN
+    ("bl_pbl_physics", 7, "sf_sfclay_physics", [7]),    # ACM2 → Pleim-Xiu
+    ("sf_surface_physics", 4, "num_land_cat", [21]),    # Noah-MP → MODIS 21
+    ("sf_urban_physics", 1, "sf_surface_physics", [2, 4]),  # UCM → Noah/Noah-MP
+]
+
+# 物理参数可选值 (供前端使用)
+PHYSICS_OPTIONS = {
+    "mp_physics": {
+        "label": "微物理方案", "values": {
+            3: "WSM3 (简单冰相)", 6: "WSM6 (霰)", 8: "Thompson (双参,推荐)",
+            10: "Morrison", 16: "WDM6 (双参暖雨)", 28: "Thompson aerosol-aware",
+        },
+    },
+    "cu_physics": {
+        "label": "积云对流", "values": {
+            0: "关闭 (dx≤10km推荐)", 1: "Kain-Fritsch", 2: "Betts-Miller-Janjic",
+            5: "Grell-3D", 6: "Tiedtke",
+        },
+    },
+    "ra_lw_physics": {
+        "label": "长波辐射", "values": {1: "RRTM", 4: "RRTMG (推荐)", 24: "New Goddard"},
+    },
+    "ra_sw_physics": {
+        "label": "短波辐射", "values": {1: "Dudhia", 4: "RRTMG (推荐)", 24: "New Goddard"},
+    },
+    "bl_pbl_physics": {
+        "label": "边界层方案", "values": {
+            1: "YSU (需配revMM5)", 2: "MYJ (需配Eta)", 5: "MYNN2 (需配MYNN)",
+            6: "MYNN3 (需配MYNN)", 7: "ACM2 (需配Pleim-Xiu)",
+        },
+    },
+    "sf_sfclay_physics": {
+        "label": "近地层方案", "values": {
+            1: "revMM5 (配YSU)", 2: "Eta (配MYJ)", 5: "MYNN (配MYNN2/3)",
+            7: "Pleim-Xiu (配ACM2)",
+        },
+    },
+    "sf_surface_physics": {
+        "label": "陆面过程", "values": {
+            2: "Noah (推荐)", 3: "RUC", 4: "Noah-MP (需土地类型=21)",
+        },
+    },
+    "sf_urban_physics": {
+        "label": "城市冠层", "values": {
+            0: "关闭", 1: "UCM (需Noah/Noah-MP)", 2: "BEP (多层冠层)", 3: "BEM (含建筑能量)",
+        },
+    },
+    "num_soil_layers": {
+        "label": "土壤层数", "values": {4: "4 (Noah)", 6: "6", 9: "9"},
+    },
+    "num_land_cat": {
+        "label": "土地类型数", "values": {21: "21 (MODIS)", 20: "20 (MODIS旧版)", 24: "24 (USGS)"},
+    },
+    "radt": {
+        "label": "辐射调用间隔(分钟)", "values": {5: "5 (默认)", 10: "10", 15: "15", 30: "30"},
+    },
+}
+
+def validate_physics(params):
+    """校验物理参数兼容性，返回 (is_valid, warnings)"""
+    warnings = []
+    for cond_field, cond_val, restrict_field, allowed in PHYSICS_COMPAT_RULES:
+        actual_cond = params.get(cond_field)
+        actual_restrict = params.get(restrict_field)
+        if actual_cond == cond_val and actual_restrict is not None and actual_restrict not in allowed:
+            cond_label = PHYSICS_OPTIONS.get(cond_field, {}).get("label", cond_field)
+            restrict_label = PHYSICS_OPTIONS.get(restrict_field, {}).get("label", restrict_field)
+            allowed_names = [PHYSICS_OPTIONS.get(restrict_field, {}).get("values", {}).get(v, str(v)) for v in allowed]
+            warnings.append(f"{cond_label} 必须配合 {'/'.join(allowed_names)}")
+    return len(warnings) == 0, warnings
+
+
 # 超算配置
 HPC_HOST = "chaosuan"
 HPC_USER = "xjm_shaoyongjin"
@@ -127,6 +244,18 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 #pickMap { width: 100%; height: 360px; border-radius: 8px; border: 1px solid #ddd; cursor: crosshair; }
 .coord-hint { font-size: 12px; color: #666; margin-top: 8px; display: flex; gap: 16px; }
 .coord-hint span { background: #e3f2fd; padding: 2px 8px; border-radius: 4px; }
+/* 专家面板 */
+.expert-panel { background: #f8f9fa; border: 1px solid #e0e0e0; border-radius: 8px; padding: 16px; margin-bottom: 12px; }
+.expert-panel .section-title { font-size: 14px; font-weight: 600; color: #555; margin-bottom: 10px; border-bottom: 1px solid #e0e0e0; padding-bottom: 6px; }
+.param-incompat select, .param-incompat input { border-color: #e53935 !important; box-shadow: 0 0 0 2px rgba(229,57,53,0.2) !important; }
+.compat-warning { background: #fff3e0; border-left: 4px solid #ff9800; padding: 8px 12px; border-radius: 4px; margin-top: 8px; font-size: 13px; color: #e65100; display: none; }
+.compat-warning.show { display: block; }
+.domain-preview { background: #e8f5e9; border: 1px solid #c8e6c9; border-radius: 8px; padding: 12px; margin-top: 12px; font-size: 13px; }
+.domain-preview table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+.domain-preview th { background: #c8e6c9; padding: 6px 8px; text-align: left; font-size: 12px; }
+.domain-preview td { padding: 4px 8px; border-bottom: 1px solid #e0e0e0; font-size: 12px; }
+.domain-preview .cfl-ok { color: #2e7d32; }
+.domain-preview .cfl-warn { color: #e65100; }
 /* 结果区域 */
 /* 响应式 */
 @media (max-width: 600px) { .form-row { flex-direction: column; } }
@@ -193,6 +322,94 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
                         <span>WGS84 经度: <b id="mapLng">118.825</b></span>
                     </div>
                 </div>
+                <!-- 区域设置 -->
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>嵌套层数</label>
+                        <select id="maxDom" onchange="onDomainChange()">
+                            <option value="1">1 层</option>
+                            <option value="2" selected>2 层</option>
+                            <option value="3">3 层</option>
+                            <option value="4">4 层</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>最内层分辨率</label>
+                        <select id="innermostDx" onchange="onDomainChange()">
+                            <option value="1000">1000m (1km)</option>
+                            <option value="2000">2000m (2km)</option>
+                            <option value="3000" selected>3000m (3km)</option>
+                            <option value="5000">5000m (5km)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>嵌套比</label>
+                        <select id="gridRatio" onchange="onDomainChange()">
+                            <option value="3" selected>3</option>
+                            <option value="5">5</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="domain-preview" id="domainPreview">
+                    <strong>📐 网格预览</strong>
+                    <table id="domainTable"></table>
+                    <div id="cflInfo" style="margin-top:6px;font-size:12px;"></div>
+                </div>
+                <!-- 数据源选择 -->
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>输入数据源</label>
+                        <select id="dataSource" onchange="onDataSourceChange()">
+                            <option value="era5">ERA5 (再分析，推荐历史模拟)</option>
+                            <option value="gfs">GFS (预报，推荐近实时模拟)</option>
+                        </select>
+                    </div>
+                </div>
+                <!-- 物理参数方案 -->
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>物理参数方案</label>
+                        <select id="physicsPreset" onchange="onPresetChange()">
+                            <option value="默认通用">默认通用</option>
+                            <option value="热带对流">热带对流</option>
+                            <option value="冬季降雪">冬季降雪</option>
+                            <option value="城市热岛">城市热岛</option>
+                            <option value="集合预报快速">集合预报快速</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="display:flex;align-items:flex-end;">
+                        <button type="button" class="btn btn-secondary" onclick="toggleExpertPanel()" id="expertToggle" style="width:auto;">展开专家面板 ▸</button>
+                    </div>
+                </div>
+                <!-- 专家面板 -->
+                <div class="expert-panel" id="expertPanel" style="display:none;">
+                    <div class="section-title">物理参数详细设置</div>
+                    <div class="form-row">
+                        <div class="form-group" id="fg_mp_physics"><label>微物理 (mp_physics)</label><select id="mp_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_cu_physics"><label>积云对流 (cu_physics)</label><select id="cu_physics" onchange="onExpertChange()"></select></div>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group" id="fg_ra_lw_physics"><label>长波辐射 (ra_lw_physics)</label><select id="ra_lw_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_ra_sw_physics"><label>短波辐射 (ra_sw_physics)</label><select id="ra_sw_physics" onchange="onExpertChange()"></select></div>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group" id="fg_bl_pbl_physics"><label>边界层 (bl_pbl_physics)</label><select id="bl_pbl_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_sf_sfclay_physics"><label>近地层 (sf_sfclay_physics) ⚡联动</label><select id="sf_sfclay_physics" onchange="onExpertChange()"></select></div>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group" id="fg_sf_surface_physics"><label>陆面过程 (sf_surface_physics)</label><select id="sf_surface_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_sf_urban_physics"><label>城市冠层 (sf_urban_physics)</label><select id="sf_urban_physics" onchange="onExpertChange()"></select></div>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group" id="fg_num_soil_layers"><label>土壤层数</label><select id="num_soil_layers" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_num_land_cat"><label>土地类型数</label><select id="num_land_cat" onchange="onExpertChange()"></select></div>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group" id="fg_radt"><label>辐射间隔 (radt, 分钟)</label><select id="radt" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_num_metgrid_levels"><label>垂直层数 (num_metgrid_levels)</label><select id="num_metgrid_levels" onchange="onExpertChange()"><option value="38">38 (ERA5)</option><option value="34">34 (GFS)</option></select></div>
+                    </div>
+                    <div class="compat-warning" id="compatWarning"></div>
+                </div>
             </form>
             <div class="actions">
                 <button class="btn btn-primary" onclick="submitTask()">提交任务</button>
@@ -250,6 +467,228 @@ let pickMap = null;
 let pickMarker = null;
 let extentOverlay = null;
 let bmapReady = false;
+
+// 物理参数预设 (前端同步后端 PHYSICS_PRESETS)
+const PHYSICS_PRESETS_JS = {
+    "默认通用": {mp_physics:8,cu_physics:0,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:1,sf_sfclay_physics:1,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:5},
+    "热带对流": {mp_physics:6,cu_physics:5,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:1,sf_sfclay_physics:1,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:5},
+    "冬季降雪": {mp_physics:16,cu_physics:0,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:2,sf_sfclay_physics:2,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:5},
+    "城市热岛": {mp_physics:8,cu_physics:0,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:7,sf_sfclay_physics:7,sf_surface_physics:4,sf_urban_physics:1,num_soil_layers:4,num_land_cat:21,radt:5},
+    "集合预报快速": {mp_physics:3,cu_physics:1,ra_lw_physics:1,ra_sw_physics:1,bl_pbl_physics:1,sf_sfclay_physics:1,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:10},
+};
+
+// 物理参数选项标签
+const PHYSICS_OPTIONS_JS = {
+    mp_physics: {3:'WSM3',6:'WSM6',8:'Thompson(推荐)',10:'Morrison',16:'WDM6',28:'Thompson aerosol'},
+    cu_physics: {0:'关闭',1:'Kain-Fritsch',2:'BMJ',5:'Grell-3D',6:'Tiedtke'},
+    ra_lw_physics: {1:'RRTM',4:'RRTMG(推荐)',24:'New Goddard'},
+    ra_sw_physics: {1:'Dudhia',4:'RRTMG(推荐)',24:'New Goddard'},
+    bl_pbl_physics: {1:'YSU',2:'MYJ',5:'MYNN2',6:'MYNN3',7:'ACM2'},
+    sf_sfclay_physics: {1:'revMM5',2:'Eta',5:'MYNN',7:'Pleim-Xiu'},
+    sf_surface_physics: {2:'Noah',3:'RUC',4:'Noah-MP'},
+    sf_urban_physics: {0:'关闭',1:'UCM',2:'BEP',3:'BEM'},
+    num_soil_layers: {4:'4',6:'6',9:'9'},
+    num_land_cat: {21:'21 MODIS',20:'20 MODIS旧',24:'24 USGS'},
+    radt: {5:'5',10:'10',15:'15',30:'30'},
+};
+
+// 兼容性校验规则
+const COMPAT_RULES_JS = [
+    ['bl_pbl_physics',1,'sf_sfclay_physics',[1]],
+    ['bl_pbl_physics',2,'sf_sfclay_physics',[2]],
+    ['bl_pbl_physics',5,'sf_sfclay_physics',[5]],
+    ['bl_pbl_physics',6,'sf_sfclay_physics',[5]],
+    ['bl_pbl_physics',7,'sf_sfclay_physics',[7]],
+    ['sf_surface_physics',4,'num_land_cat',[21]],
+    ['sf_urban_physics',1,'sf_surface_physics',[2,4]],
+];
+
+// 专家面板展开状态
+let expertExpanded = false;
+
+// 初始化专家面板下拉选项
+function initExpertPanel() {
+    const physKeys = ['mp_physics','cu_physics','ra_lw_physics','ra_sw_physics','bl_pbl_physics','sf_sfclay_physics','sf_surface_physics','sf_urban_physics','num_soil_layers','num_land_cat','radt'];
+    physKeys.forEach(key => {
+        const sel = document.getElementById(key);
+        if (!sel || !PHYSICS_OPTIONS_JS[key]) return;
+        sel.innerHTML = Object.entries(PHYSICS_OPTIONS_JS[key]).map(([v,label]) => `<option value="${v}">${v} - ${label}</option>`).join('');
+    });
+    // 加载默认预设
+    onPresetChange();
+}
+
+// 选择预设
+function onPresetChange() {
+    const preset = document.getElementById('physicsPreset').value;
+    const vals = PHYSICS_PRESETS_JS[preset];
+    if (!vals) return;
+    Object.entries(vals).forEach(([k,v]) => {
+        const sel = document.getElementById(k);
+        if (sel) sel.value = v;
+    });
+    validateCompat();
+}
+
+// 切换专家面板
+function toggleExpertPanel() {
+    expertExpanded = !expertExpanded;
+    const panel = document.getElementById('expertPanel');
+    const btn = document.getElementById('expertToggle');
+    if (expertExpanded) {
+        panel.style.display = 'block';
+        btn.textContent = '收起专家面板 ▾';
+    } else {
+        panel.style.display = 'none';
+        btn.textContent = '展开专家面板 ▸';
+    }
+}
+
+// 专家参数变更
+function onExpertChange() {
+    document.getElementById('physicsPreset').value = '';
+    validateCompat();
+}
+
+// 校验兼容性
+function validateCompat() {
+    const warning = document.getElementById('compatWarning');
+    const warnings = [];
+    // 清除所有高亮
+    document.querySelectorAll('.param-incompat').forEach(el => el.classList.remove('param-incompat'));
+    COMPAT_RULES_JS.forEach(([condField, condVal, restrictField, allowed]) => {
+        const condEl = document.getElementById(condField);
+        const restrictEl = document.getElementById(restrictField);
+        if (!condEl || !restrictEl) return;
+        if (parseInt(condEl.value) === condVal && !allowed.includes(parseInt(restrictEl.value))) {
+            const fg = document.getElementById('fg_' + restrictField);
+            if (fg) fg.classList.add('param-incompat');
+            const rLabel = PHYSICS_OPTIONS_JS[restrictField] ? PHYSICS_OPTIONS_JS[restrictField][allowed[0]] || allowed[0] : allowed[0];
+            warnings.push(`${condField}=${condVal} 必须配合 ${restrictField}=${allowed.join('/')}`);
+        }
+    });
+    if (warnings.length > 0) {
+        warning.textContent = '⚠️ 兼容性警告: ' + warnings.join('; ');
+        warning.classList.add('show');
+    } else {
+        warning.classList.remove('show');
+    }
+}
+
+// 数据源变更联动
+function onDataSourceChange() {
+    const ds = document.getElementById('dataSource').value;
+    if (ds === 'gfs') {
+        document.getElementById('num_metgrid_levels').value = '34';
+    } else {
+        document.getElementById('num_metgrid_levels').value = '38';
+    }
+}
+
+// CD-based 域名计算 (前端 JS 实现，与 domain_utils.py 同步)
+function computeAllDomains() {
+    const maxDom = parseInt(document.getElementById('maxDom').value);
+    const innermostDx = parseInt(document.getElementById('innermostDx').value);
+    const gridRatio = parseInt(document.getElementById('gridRatio').value);
+    const padding = 10;
+    const innermost = maxDom - 1;
+    const domains = new Array(maxDom).fill(null);
+    // 最内层默认网格数
+    domains[innermost] = {dx: innermostDx, e_we: 51, e_sn: 41};
+    // 从内向外推算
+    for (let k = innermost - 1; k >= 0; k--) {
+        const child = domains[k + 1];
+        const parentDx = child.dx * gridRatio;
+        const childHalfEW = (child.e_we - 1) * child.dx / 2;
+        const childHalfNS = (child.e_sn - 1) * child.dx / 2;
+        const parentHalfEW = childHalfEW + padding * parentDx;
+        const parentHalfNS = childHalfNS + padding * parentDx;
+        domains[k] = {
+            dx: parentDx,
+            e_we: Math.floor(2 * parentHalfEW / parentDx) + 1,
+            e_sn: Math.floor(2 * parentHalfNS / parentDx) + 1,
+        };
+    }
+    // 填充显示信息
+    domains.forEach((d, i) => {
+        d.level = i + 1;
+        d.approxEW = ((d.e_we - 1) * d.dx / 1000).toFixed(1);
+        d.approxNS = ((d.e_sn - 1) * d.dx / 1000).toFixed(1);
+        if (i > 0) {
+            d.iParentStart = padding + 1;
+            d.jParentStart = padding + 1;
+        } else {
+            d.iParentStart = 1;
+            d.jParentStart = 1;
+        }
+    });
+    return domains;
+}
+
+// 域名变更时更新预览
+function onDomainChange() {
+    const domains = computeAllDomains();
+    const table = document.getElementById('domainTable');
+    let html = '<tr><th>层级</th><th>dx (m)</th><th>e_we×e_sn</th><th>约覆盖范围</th></tr>';
+    domains.forEach(d => {
+        html += `<tr><td>D0${d.level}</td><td>${d.dx}</td><td>${d.e_we}×${d.e_sn}</td><td>≈${d.approxEW}×${d.approxNS} km</td></tr>`;
+    });
+    table.innerHTML = html;
+
+    // CFL 信息
+    const outerDx = domains[0].dx;
+    const timeStep = 5 * (outerDx / 1000);
+    const cflInfo = document.getElementById('cflInfo');
+    if (timeStep <= 6 * (outerDx / 1000)) {
+        cflInfo.innerHTML = `<span class="cfl-ok">✓ CFL: time_step=${timeStep}s ≤ 6×${outerDx/1000}km=${6*outerDx/1000}s</span>`;
+    } else {
+        cflInfo.innerHTML = `<span class="cfl-warn">⚠ CFL: time_step=${timeStep}s > 6×${outerDx/1000}km=${6*outerDx/1000}s</span>`;
+    }
+
+    // 更新地图矩形 (需要地图已加载)
+    if (pickMap) {
+        updateDomainRect();
+    }
+}
+
+// 根据域名参数更新地图上的矩形
+function updateDomainRect() {
+    if (!pickMap) return;
+    const domains = computeAllDomains();
+    const innerDom = domains[domains.length - 1];
+    const lat = parseFloat(document.getElementById('refLat').value) || 32.048;
+    const lng = parseFloat(document.getElementById('refLon').value) || 118.825;
+    const cosLat = Math.cos(lat * Math.PI / 180);
+    const METERS_PER_DEG = 111320;
+    const halfEW = (innerDom.e_we - 1) * innerDom.dx / 2;
+    const halfNS = (innerDom.e_sn - 1) * innerDom.dx / 2;
+    const dLng = halfEW / (METERS_PER_DEG * cosLat);
+    const dLat = halfNS / METERS_PER_DEG;
+    // 计算四个角
+    const corners = [
+        [lng - dLng, lat - dLat],
+        [lng + dLng, lat - dLat],
+        [lng + dLng, lat + dLat],
+        [lng - dLng, lat + dLat],
+    ];
+    // 转换到 BD09
+    const bdCorners = corners.map(([lo, la]) => {
+        const bd = wgs84ToBd09(lo, la);
+        return new BMap.Point(bd.lng, bd.lat);
+    });
+    // 重绘
+    if (extentOverlay) pickMap.removeOverlay(extentOverlay);
+    extentOverlay = new BMap.Polygon(bdCorners, {
+        strokeColor: '#e53935', strokeWeight: 2, strokeOpacity: 0.8,
+        strokeStyle: 'dashed', fillColor: '#e53935', fillOpacity: 0.08,
+    });
+    pickMap.addOverlay(extentOverlay);
+}
+
+// 初始化域名预览
+function initDomainPreview() {
+    onDomainChange();
+}
 
 // 等待百度地图 JS 就绪
 function whenBMapReady() {
@@ -311,32 +750,12 @@ function wgs84ToBd09(lng, lat) {
     return [z * Math.cos(theta) + 0.0065, z * Math.sin(theta) + 0.006];
 }
 
-// WRF 域尺寸 (按照图片显示比例: ~105km×100km)
-const DOMAIN_HALF_EW = 52500;  // ~105km / 2
-const DOMAIN_HALF_NS = 50000;  // ~100km / 2
+// WRF 域尺寸 — 动态计算，使用 updateDomainRect() 替代硬编码
 const METERS_PER_DEG = 111320;
 
 // 画 / 更新 WRF 模拟区域范围矩形
 function drawDomainExtent(wgsLng, wgsLat) {
-    const cosLat = Math.cos(wgsLat * Math.PI / 180);
-    const dLng = DOMAIN_HALF_EW / (METERS_PER_DEG * cosLat);
-    const dLat = DOMAIN_HALF_NS / METERS_PER_DEG;
-    const corners = [
-        [wgsLng - dLng, wgsLat + dLat], // NW
-        [wgsLng + dLng, wgsLat + dLat], // NE
-        [wgsLng + dLng, wgsLat - dLat], // SE
-        [wgsLng - dLng, wgsLat - dLat], // SW
-    ];
-    const bdCorners = corners.map(c => {
-        const [bdLng, bdLat] = wgs84ToBd09(c[0], c[1]);
-        return new BMap.Point(bdLng, bdLat);
-    });
-    if (extentOverlay) { pickMap.removeOverlay(extentOverlay); }
-    extentOverlay = new BMap.Polygon(bdCorners, {
-        strokeColor: '#e53935', strokeWeight: 2, strokeOpacity: 0.9,
-        fillColor: '#e53935', fillOpacity: 0.08, strokeStyle: 'dashed'
-    });
-    pickMap.addOverlay(extentOverlay);
+    updateDomainRect();
 }
 
 async function initPickMap() {
@@ -360,9 +779,13 @@ async function initPickMap() {
     fitRectToViewport(wgsLng, wgsLat);
 
     function fitRectToViewport(lng, lat) {
+        const domains = computeAllDomains();
+        const innerDom = domains[domains.length - 1];
         const cosLat = Math.cos(lat * Math.PI / 180);
-        const dLng = DOMAIN_HALF_EW / (METERS_PER_DEG * cosLat);
-        const dLat = DOMAIN_HALF_NS / METERS_PER_DEG;
+        const halfEW = (innerDom.e_we - 1) * innerDom.dx / 2;
+        const halfNS = (innerDom.e_sn - 1) * innerDom.dx / 2;
+        const dLng = halfEW / (METERS_PER_DEG * cosLat);
+        const dLat = halfNS / METERS_PER_DEG;
         // 矩形向外扩展 20% 作为边距
         const margin = 1.2;
         const corners = [
@@ -417,6 +840,8 @@ async function initPickMap() {
 }
 
 initPickMap();
+initExpertPanel();
+initDomainPreview();
 
 function validateForm() {
     const lat = parseFloat(document.getElementById('refLat').value);
@@ -469,6 +894,37 @@ function submitTask() {
         ref_lat: parseFloat(document.getElementById('refLat').value),
         ref_lon: parseFloat(document.getElementById('refLon').value),
     };
+
+    // 追加数据源参数
+    params.data_source = document.getElementById('dataSource').value;
+
+    // 追加物理参数
+    const physPreset = document.getElementById('physicsPreset').value;
+    if (physPreset && PHYSICS_PRESETS_JS[physPreset]) {
+        params.physics_preset = physPreset;
+    }
+    // 无论是否展开专家面板，都发送所有物理参数
+    const physKeys = ['mp_physics','cu_physics','ra_lw_physics','ra_sw_physics','bl_pbl_physics','sf_sfclay_physics','sf_surface_physics','sf_urban_physics','num_soil_layers','num_land_cat','radt','num_metgrid_levels'];
+    physKeys.forEach(k => {
+        const el = document.getElementById(k);
+        if (el) params[k] = parseInt(el.value);
+    });
+
+    // 追加域名参数
+    const domains = computeAllDomains();
+    params.max_dom = domains.length;
+    params.grid_ratio = parseInt(document.getElementById('gridRatio').value);
+    domains.forEach((d, i) => {
+        const lvl = i + 1;
+        params['dx_d0' + lvl] = d.dx;
+        params['dy_d0' + lvl] = d.dx;
+        params['e_we_d0' + lvl] = d.e_we;
+        params['e_sn_d0' + lvl] = d.e_sn;
+        if (i > 0) {
+            params['i_parent_start'] = d.iParentStart;
+            params['j_parent_start'] = d.jParentStart;
+        }
+    });
 
     resetSteps();
     document.getElementById('statusPanel').classList.add('active');
@@ -1436,6 +1892,33 @@ def _execute_task(task_id, params, password):
             f"export WRF_END_HOUR={params['end_hour']:02d}\n"
             f"export WRF_REF_LAT={params['ref_lat']}\n"
             f"export WRF_REF_LON={params['ref_lon']}\n"
+            f"export WRF_DATA_SOURCE={params.get('data_source', 'era5')}\n"
+            f"export WRF_NUM_METGRID_LEVELS={params.get('num_metgrid_levels', 38)}\n"
+            f"export WRF_MP_PHYSICS={params.get('mp_physics', 8)}\n"
+            f"export WRF_CU_PHYSICS={params.get('cu_physics', 0)}\n"
+            f"export WRF_RA_LW_PHYSICS={params.get('ra_lw_physics', 4)}\n"
+            f"export WRF_RA_SW_PHYSICS={params.get('ra_sw_physics', 4)}\n"
+            f"export WRF_BL_PBL_PHYSICS={params.get('bl_pbl_physics', 1)}\n"
+            f"export WRF_SF_SFCLAY_PHYSICS={params.get('sf_sfclay_physics', 1)}\n"
+            f"export WRF_SF_SURFACE_PHYSICS={params.get('sf_surface_physics', 2)}\n"
+            f"export WRF_SF_URBAN_PHYSICS={params.get('sf_urban_physics', 0)}\n"
+            f"export WRF_NUM_SOIL_LAYERS={params.get('num_soil_layers', 4)}\n"
+            f"export WRF_NUM_LAND_CAT={params.get('num_land_cat', 21)}\n"
+            f"export WRF_RADT={params.get('radt', 5)}\n"
+            f"export WRF_MAX_DOM={params.get('max_dom', 2)}\n"
+            f"export WRF_DX={params.get('dx_d01', 9000)}\n"
+            f"export WRF_DX_D01={params.get('dx_d01', 9000)}\n"
+            f"export WRF_DX_D02={params.get('dx_d02', 3000)}\n"
+            f"export WRF_DY_D01={params.get('dy_d01', 9000)}\n"
+            f"export WRF_DY_D02={params.get('dy_d02', 3000)}\n"
+            f"export WRF_E_WE_D01={params.get('e_we_d01', 21)}\n"
+            f"export WRF_E_WE_D02={params.get('e_we_d02', 31)}\n"
+            f"export WRF_E_SN_D01={params.get('e_sn_d01', 19)}\n"
+            f"export WRF_E_SN_D02={params.get('e_sn_d02', 25)}\n"
+            f"export WRF_PARENT_GRID_RATIO={params.get('grid_ratio', 3)}\n"
+            f"export WRF_PARENT_TIME_STEP_RATIO={params.get('grid_ratio', 3)}\n"
+            f"export WRF_I_PARENT_START={params.get('i_parent_start', 6)}\n"
+            f"export WRF_J_PARENT_START={params.get('j_parent_start', 6)}\n"
             f"bash wrf.sh </dev/null 2>&1 | tee wrf_run.log\n"
         )
 
@@ -1582,6 +2065,16 @@ def index():
     return render_template_string(INDEX_HTML, api_key=api_key)
 
 
+@app.route("/api/physics-options")
+def physics_options():
+    """返回物理参数可选值和预设方案"""
+    return jsonify({
+        "options": PHYSICS_OPTIONS,
+        "presets": PHYSICS_PRESETS,
+        "compat_rules": [list(r) for r in PHYSICS_COMPAT_RULES],
+    })
+
+
 @app.route("/submit", methods=["POST"])
 def submit():
     data = request.json
@@ -1610,6 +2103,40 @@ def submit():
     # 限制时间跨度不超过 30 天
     if (et - st).days > 30:
         return jsonify({"error": "模拟时间跨度不能超过 30 天"}), 400
+
+    # 物理参数处理：预设优先，自定义覆盖
+    physics_preset = data.get("physics_preset", "")
+    if physics_preset and physics_preset in PHYSICS_PRESETS:
+        preset_params = PHYSICS_PRESETS[physics_preset]
+        for k, v in preset_params.items():
+            if k not in data:  # 预设值不覆盖用户明确指定的值
+                data[k] = v
+    # 如果没有任何物理参数传入，使用默认预设
+    if not any(k in data for k in ["mp_physics", "cu_physics", "ra_lw_physics"]):
+        default_preset = PHYSICS_PRESETS.get("默认通用", {})
+        for k, v in default_preset.items():
+            data.setdefault(k, v)
+
+    # 确保所有物理参数都是整数类型
+    for k in PHYSICS_PRESETS.get("默认通用", {}).keys():
+        if k in data:
+            data[k] = int(data[k])
+
+    # 校验物理参数兼容性
+    is_valid, warnings = validate_physics(data)
+    if warnings:
+        # 记录警告但不阻止提交（前端已校验）
+        import logging
+        logging.warning(f"物理参数兼容性警告: {'; '.join(warnings)}")
+
+    # 数据源参数
+    data_source = data.get("data_source", "era5")
+    if data_source not in ("era5", "gfs"):
+        data_source = "era5"
+    data["data_source"] = data_source
+    # 自动设置 num_metgrid_levels
+    if "num_metgrid_levels" not in data:
+        data["num_metgrid_levels"] = 34 if data_source == "gfs" else 38
 
     task_id = uuid.uuid4().hex[:12]
 
