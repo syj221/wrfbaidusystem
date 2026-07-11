@@ -92,17 +92,20 @@ else
 fi
 
 # 格式化补齐两位数
-START_YEAR=$(printf "%04d" $START_YEAR)
-START_MONTH=$(printf "%02d" $START_MONTH)
-START_DAY=$(printf "%02d" $START_DAY)
-START_HOUR=$(printf "%02d" $START_HOUR)
-END_YEAR=$(printf "%04d" $END_YEAR)
-END_MONTH=$(printf "%02d" $END_MONTH)
-END_DAY=$(printf "%02d" $END_DAY)
-END_HOUR=$(printf "%02d" $END_HOUR)
+fmt2() { printf "%02d" "$((10#$1))"; }
+fmt4() { printf "%04d" "$((10#$1))"; }
+
+START_YEAR=$(fmt4 "$START_YEAR")
+START_MONTH=$(fmt2 "$START_MONTH")
+START_DAY=$(fmt2 "$START_DAY")
+START_HOUR=$(fmt2 "$START_HOUR")
+END_YEAR=$(fmt4 "$END_YEAR")
+END_MONTH=$(fmt2 "$END_MONTH")
+END_DAY=$(fmt2 "$END_DAY")
+END_HOUR=$(fmt2 "$END_HOUR")
 
 # 生成带时间特征的工作目录后缀，用于区分不同任务
-TASK_TAG="${START_YEAR}${START_MONTH}${START_DAY}_${END_YEAR}${END_MONTH}${END_DAY}_lat${REF_LAT}_lon${REF_LON}"
+TASK_TAG="${WRF_TASK_TAG:-${START_YEAR}${START_MONTH}${START_DAY}_${END_YEAR}${END_MONTH}${END_DAY}_lat${REF_LAT}_lon${REF_LON}}"
 
 #===============================================================================
 # 函数定义
@@ -136,6 +139,224 @@ check_status() {
         log_info "$1 - 成功"
         return 0
     fi
+}
+
+# 跨平台日期转 epoch 秒 (兼容 Linux date -d 和 macOS date -j)
+# 用法: date_to_epoch "YYYY-MM-DD HH:MM:SS"
+date_to_epoch() {
+    local dt="$1"
+    if date -d "$dt" +%s 2>/dev/null; then
+        return 0
+    fi
+    # macOS fallback: date -j -f "%Y-%m-%d %H:%M:%S" "2025-04-01 00:00:00" +%s
+    if date -j -f "%Y-%m-%d %H:%M:%S" "$dt" +%s 2>/dev/null; then
+        return 0
+    fi
+    echo "0"
+    return 1
+}
+
+domain_value() {
+    local prefix="$1"
+    local lvl="$2"
+    local fallback="$3"
+    local suffix
+    suffix=$(fmt2 "$lvl")
+    local var="${prefix}_D${suffix}"
+    echo "${!var:-$fallback}"
+}
+
+csv_join_domains() {
+    local prefix="$1"
+    local fallback="$2"
+    local out=""
+    local max_dom=${WRF_MAX_DOM:-2}
+    for lvl in $(seq 1 "$max_dom"); do
+        local value
+        value=$(domain_value "$prefix" "$lvl" "$fallback")
+        if [ -z "$out" ]; then out="$value"; else out="${out}, ${value}"; fi
+    done
+    echo "$out"
+}
+
+csv_repeat() {
+    local value="$1"
+    local out=""
+    local max_dom=${WRF_MAX_DOM:-2}
+    for lvl in $(seq 1 "$max_dom"); do
+        if [ -z "$out" ]; then out="$value"; else out="${out}, ${value}"; fi
+    done
+    echo "$out"
+}
+
+csv_parent_ids_wps() {
+    local out=""
+    local max_dom=${WRF_MAX_DOM:-2}
+    for lvl in $(seq 1 "$max_dom"); do
+        local value=1
+        if [ "$lvl" -gt 2 ]; then value=$((lvl - 1)); fi
+        if [ -z "$out" ]; then out="$value"; else out="${out}, ${value}"; fi
+    done
+    echo "$out"
+}
+
+csv_parent_ids_wrf() {
+    local out=""
+    local max_dom=${WRF_MAX_DOM:-2}
+    for lvl in $(seq 1 "$max_dom"); do
+        local value=0
+        if [ "$lvl" -gt 1 ]; then value=$((lvl - 1)); fi
+        if [ -z "$out" ]; then out="$value"; else out="${out}, ${value}"; fi
+    done
+    echo "$out"
+}
+
+csv_grid_ids() {
+    local out=""
+    local max_dom=${WRF_MAX_DOM:-2}
+    for lvl in $(seq 1 "$max_dom"); do
+        if [ -z "$out" ]; then out="$lvl"; else out="${out}, ${lvl}"; fi
+    done
+    echo "$out"
+}
+
+csv_grid_ratios() {
+    local out="1"
+    local max_dom=${WRF_MAX_DOM:-2}
+    for lvl in $(seq 2 "$max_dom"); do
+        local parent_dx child_dx ratio
+        parent_dx=$(domain_value "WRF_DX" $((lvl - 1)) 27000)
+        child_dx=$(domain_value "WRF_DX" "$lvl" 9000)
+        ratio=$(( parent_dx / child_dx ))
+        out="${out}, ${ratio}"
+    done
+    echo "$out"
+}
+
+csv_parent_starts() {
+    local axis="$1"
+    local out="1"
+    local max_dom=${WRF_MAX_DOM:-2}
+    for lvl in $(seq 2 "$max_dom"); do
+        local var value
+        if [ "$axis" = "i" ]; then
+            var="WRF_I_PARENT_START_D$(printf "%02d" "$lvl")"
+            value=${!var:-${WRF_I_PARENT_START:-6}}
+        else
+            var="WRF_J_PARENT_START_D$(printf "%02d" "$lvl")"
+            value=${!var:-${WRF_J_PARENT_START:-6}}
+        fi
+        out="${out}, ${value}"
+    done
+    echo "$out"
+}
+
+csv_nested_flags() {
+    local first="$1"
+    local rest="$2"
+    local out="$first"
+    local max_dom=${WRF_MAX_DOM:-2}
+    for lvl in $(seq 2 "$max_dom"); do
+        out="${out}, ${rest}"
+    done
+    echo "$out"
+}
+
+load_task_config() {
+    if [ -z "${WRF_TASK_CONFIG:-}" ] || [ ! -f "${WRF_TASK_CONFIG}" ]; then
+        return 0
+    fi
+    log_info "读取任务配置: ${WRF_TASK_CONFIG}"
+    local pybin=""
+    if command -v python3 >/dev/null 2>&1; then
+        pybin=python3
+    elif command -v python >/dev/null 2>&1; then
+        pybin=python
+    else
+        log_warn "未找到 python/python3，跳过 task_config.json，使用环境变量"
+        return 0
+    fi
+    local exports
+    exports=$("$pybin" - "$WRF_TASK_CONFIG" <<'PY'
+import json, shlex, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    cfg = json.load(fh)
+
+def emit(name, value):
+    if value is None:
+        return
+    print(f"export {name}={shlex.quote(str(value))}")
+
+tr = cfg.get("time_range", {})
+center = cfg.get("center", {})
+phys = cfg.get("physics", {})
+emit("WRF_TASK_TAG", cfg.get("output", {}).get("task_tag") or cfg.get("display_id"))
+emit("WRF_DATA_SOURCE", cfg.get("data_source", "era5"))
+emit("WRF_MAX_DOM", cfg.get("max_dom", len(cfg.get("domains", [])) or 1))
+emit("WRF_START_YEAR", tr.get("start_year"))
+emit("WRF_START_MONTH", f"{int(tr.get('start_month')):02d}" if tr.get("start_month") is not None else None)
+emit("WRF_START_DAY", f"{int(tr.get('start_day')):02d}" if tr.get("start_day") is not None else None)
+emit("WRF_START_HOUR", f"{int(tr.get('start_hour')):02d}" if tr.get("start_hour") is not None else None)
+emit("WRF_END_YEAR", tr.get("end_year"))
+emit("WRF_END_MONTH", f"{int(tr.get('end_month')):02d}" if tr.get("end_month") is not None else None)
+emit("WRF_END_DAY", f"{int(tr.get('end_day')):02d}" if tr.get("end_day") is not None else None)
+emit("WRF_END_HOUR", f"{int(tr.get('end_hour')):02d}" if tr.get("end_hour") is not None else None)
+emit("WRF_REF_LAT", center.get("lat"))
+emit("WRF_REF_LON", center.get("lon"))
+mapping = {
+    "num_metgrid_levels": "WRF_NUM_METGRID_LEVELS",
+    "mp_physics": "WRF_MP_PHYSICS",
+    "cu_physics": "WRF_CU_PHYSICS",
+    "ra_lw_physics": "WRF_RA_LW_PHYSICS",
+    "ra_sw_physics": "WRF_RA_SW_PHYSICS",
+    "bl_pbl_physics": "WRF_BL_PBL_PHYSICS",
+    "sf_sfclay_physics": "WRF_SF_SFCLAY_PHYSICS",
+    "sf_surface_physics": "WRF_SF_SURFACE_PHYSICS",
+    "sf_urban_physics": "WRF_SF_URBAN_PHYSICS",
+    "num_soil_layers": "WRF_NUM_SOIL_LAYERS",
+    "num_land_cat": "WRF_NUM_LAND_CAT",
+    "radt": "WRF_RADT",
+}
+for key, env in mapping.items():
+    emit(env, phys.get(key))
+for idx, domain in enumerate(cfg.get("domains", []), 1):
+    suffix = f"D{idx:02d}"
+    emit(f"WRF_DX_{suffix}", domain.get("dx"))
+    emit(f"WRF_DY_{suffix}", domain.get("dy"))
+    emit(f"WRF_E_WE_{suffix}", domain.get("e_we"))
+    emit(f"WRF_E_SN_{suffix}", domain.get("e_sn"))
+    emit(f"WRF_I_PARENT_START_{suffix}", domain.get("i_parent_start"))
+    emit(f"WRF_J_PARENT_START_{suffix}", domain.get("j_parent_start"))
+PY
+)
+    eval "$exports"
+    START_YEAR=${WRF_START_YEAR:-$START_YEAR}
+    START_MONTH=${WRF_START_MONTH:-$START_MONTH}
+    START_DAY=${WRF_START_DAY:-$START_DAY}
+    START_HOUR=${WRF_START_HOUR:-$START_HOUR}
+    END_YEAR=${WRF_END_YEAR:-$END_YEAR}
+    END_MONTH=${WRF_END_MONTH:-$END_MONTH}
+    END_DAY=${WRF_END_DAY:-$END_DAY}
+    END_HOUR=${WRF_END_HOUR:-$END_HOUR}
+    REF_LAT=${WRF_REF_LAT:-$REF_LAT}
+    REF_LON=${WRF_REF_LON:-$REF_LON}
+    TASK_TAG=${WRF_TASK_TAG:-$TASK_TAG}
+}
+
+stage_status_file() {
+    echo "${STAGE_STATUS_FILE:-${WORK_DIR}/stage_status_${TASK_TAG}.jsonl}"
+}
+
+write_stage() {
+    local stage="$1"
+    local status="$2"
+    local message="${3:-}"
+    local file
+    file=$(stage_status_file)
+    mkdir -p "$(dirname "$file")" 2>/dev/null || true
+    printf '{"time":"%s","stage":"%s","status":"%s","message":"%s"}\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$stage" "$status" "$(echo "$message" | sed 's/"/\\"/g')" >> "$file"
 }
 
 #===============================================================================
@@ -248,13 +469,12 @@ step1_data_preparation() {
 
 #===============================================================================
 # 步骤1b: GFS 数据准备 (当 WRF_DATA_SOURCE=gfs 时替代 step1)
-# 从 NOMADS 下载 GFS 0.25° 分析/预报数据
+# 从 NOMADS 下载 GFS 0.25° 全球分析/预报数据，并按 cycle/fhour 复用
 #===============================================================================
 step1_gfs_data_preparation() {
     log_step "步骤1 (GFS): 从 NOMADS 下载 GFS 分析/预报数据"
 
-    local gfs_dir="${USER_HOME}/Data/GFS"
-    mkdir -p "$gfs_dir"
+    local gfs_root="${USER_HOME}/Data/GFS"
 
     # 确定 GFS cycle (取开始时间之前最近的 00/06/12/18Z)
     local sim_year=${START_YEAR}
@@ -272,57 +492,76 @@ step1_gfs_data_preparation() {
         fi
     done
     # 格式化 cycle 为 2 位，不足 2 位前面补 0
-    gfs_hour=$(printf "%02d" $gfs_hour)
+    gfs_hour=$(fmt2 "$gfs_hour")
     local gfs_date="${sim_year}${sim_month}${sim_day}"
 
     log_info "GFS Cycle: ${gfs_date}/${gfs_hour}Z"
+    local gfs_dir="${gfs_root}/${gfs_date}${gfs_hour}"
+    mkdir -p "$gfs_dir"
 
     # 计算需要的 forecast hours (从开始到结束)
-    local total_hours=$(( (END_EPOCH - START_EPOCH) / 3600 ))
+    # 安全回退：若 epoch 计算失败则按天数估算
+    local total_hours
+    if [ -n "${START_EPOCH}" ] && [ -n "${END_EPOCH}" ] && [ "${START_EPOCH}" != "0" ] && [ "${END_EPOCH}" != "0" ]; then
+        total_hours=$(( (END_EPOCH - START_EPOCH) / 3600 ))
+    else
+        # 回退：按日期天数估算
+        total_hours=$(( (END_YEAR - START_YEAR) * 365 * 24 + (END_MONTH - START_MONTH) * 30 * 24 + (END_DAY - START_DAY) * 24 + (END_HOUR - START_HOUR) ))
+    fi
     if [ "${total_hours}" -lt 0 ]; then total_hours=$((total_hours + 24)); fi
     # 分析场(f000) + 每 3 小时预报
     local max_fhour=$(( total_hours + 6 ))  # 多下一些做缓冲
 
-    # 计算经纬度范围 (区域中心 ± 约 3 度确保覆盖)
-    local LAT_MIN LT_MAX LON_MIN LON_MAX
-    LAT_MIN=$(echo "${REF_LAT} - 3" | bc 2>/dev/null || echo "$((REF_LAT - 3))")
-    LAT_MAX=$(echo "${REF_LAT} + 3" | bc 2>/dev/null || echo "$((REF_LAT + 3))")
-    LON_MIN=$(echo "${REF_LON} - 3" | bc 2>/dev/null || echo "$((REF_LON - 3))")
-    LON_MAX=$(echo "${REF_LON} + 3" | bc 2>/dev/null || echo "$((REF_LON + 3))")
+    log_info "GFS缓存目录: ${gfs_dir}"
+    log_info "下载完整全球GFS文件，WPS按任务经纬度和嵌套域处理区域"
 
-    log_info "下载区域: lat ${LAT_MIN}-${LAT_MAX}, lon ${LON_MIN}-${LON_MAX}"
-
-    # 下载 GFS 数据 (使用 NOMADS 过滤器，服务器端子区域裁剪)
+    # 下载 GFS 数据 (完整全球文件，按 cycle/fhour 复用)
     local downloaded=0
+    local missing=0
     for fhour in $(seq 0 3 ${max_fhour}); do
         local fh=$(printf "%03d" $fhour)
         local outfile="${gfs_dir}/gfs.t${gfs_hour}z.pgrb2.0p25.f${fh}"
         if [ -f "$outfile" ] && [ -s "$outfile" ]; then
-            log_info "  已存在: f${fh}"
+            log_info "  复用缓存: f${fh}"
             ((downloaded++))
             continue
         fi
-        # NOMADS 下载 URL (子区域裁剪)
-        local url="https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
-        url="${url}?file=gfs.t${gfs_hour}z.pgrb2.0p25.f${fh}"
-        url="${url}&subregion=&leftlon=${LON_MIN}&rightlon=${LON_MAX}"
-        url="${url}&toplat=${LAT_MAX}&bottomlat=${LAT_MIN}"
-        url="${url}&dir=%2Fgfs.${gfs_date}%2F${gfs_hour}%2Fatmos"
-
         log_info "  下载: f${fh} ..."
-        if wget -q --timeout=30 -O "$outfile" "$url" 2>/dev/null; then
-            if [ -s "$outfile" ]; then
-                log_info "    ✓ f${fh} ($(du -h "$outfile" | cut -f1))"
-                ((downloaded++))
-            else
-                log_warn "    ✗ f${fh} 文件为空，跳过"
-                rm -f "$outfile"
+        local file_name="gfs.t${gfs_hour}z.pgrb2.0p25.f${fh}"
+        local urls=(
+            "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/gfs.${gfs_date}/${gfs_hour}/atmos/${file_name}"
+            "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/v16.3/gfs.${gfs_date}/${gfs_hour}/atmos/${file_name}"
+        )
+        local ok=0
+        for url in "${urls[@]}"; do
+            log_info "    检查: ${url}"
+            if ! wget -q --spider --timeout=30 --tries=1 "$url" 2>/dev/null; then
+                log_warn "    URL不可用，尝试下一个源"
+                continue
             fi
-        else
-            log_warn "    ✗ f${fh} 下载失败，跳过"
+            log_info "    下载源: ${url}"
+            if wget -c --tries=3 --timeout=60 --read-timeout=300 -O "$outfile" "$url" 2>/dev/null; then
+                if [ -s "$outfile" ]; then
+                    log_info "    ✓ f${fh} ($(du -h "$outfile" | cut -f1))"
+                    ((downloaded++))
+                    ok=1
+                    break
+                fi
+                log_warn "    f${fh} 下载后文件为空，尝试下一个源"
+            fi
+            log_warn "    当前源下载失败，尝试下一个源"
+        done
+        if [ "$ok" -ne 1 ]; then
+            log_error "    ✗ f${fh} 下载失败"
             rm -f "$outfile"
+            ((missing++))
         fi
     done
+
+    if [ "$missing" -gt 0 ]; then
+        log_error "GFS 数据不完整: 缺少 ${missing} 个必需 forecast hour"
+        exit 1
+    fi
 
     log_info "GFS 数据准备完成: 共 ${downloaded} 个文件 → ${gfs_dir}/"
 
@@ -445,27 +684,41 @@ step3_wps_processing() {
     cd ${WPS_WORK_DIR}
     log_info "当前工作目录: $(pwd)"
 
+    local max_dom=${WRF_MAX_DOM:-2}
+    local WPS_START_DATES WPS_END_DATES WPS_PARENT_IDS WPS_GRID_RATIOS WPS_I_STARTS WPS_J_STARTS
+    local WPS_E_WE WPS_E_SN WPS_GEOG_RES
+    WPS_START_DATES=$(csv_repeat "'${START_YEAR}-${START_MONTH}-${START_DAY}_${START_HOUR}:00:00'")
+    WPS_END_DATES=$(csv_repeat "'${END_YEAR}-${END_MONTH}-${END_DAY}_${END_HOUR}:00:00'")
+    WPS_PARENT_IDS=$(csv_parent_ids_wps)
+    WPS_GRID_RATIOS=$(csv_grid_ratios)
+    WPS_I_STARTS=$(csv_parent_starts i)
+    WPS_J_STARTS=$(csv_parent_starts j)
+    WPS_E_WE=$(csv_join_domains WRF_E_WE 100)
+    WPS_E_SN=$(csv_join_domains WRF_E_SN 80)
+    WPS_GEOG_RES=$(csv_repeat "'default'")
+    log_info "嵌套层数: ${max_dom}, parent_grid_ratio: ${WPS_GRID_RATIOS}"
+
     # 3.1 创建namelist.wps配置文件
     log_info "创建namelist.wps配置文件..."
     cat > namelist.wps << WPS_EOF
 &share
  wrf_core             = 'ARW'
- max_dom              = ${WRF_MAX_DOM:-2}
- start_date           = '${START_YEAR}-${START_MONTH}-${START_DAY}_${START_HOUR}:00:00', '${START_YEAR}-${START_MONTH}-${START_DAY}_${START_HOUR}:00:00'
- end_date             = '${END_YEAR}-${END_MONTH}-${END_DAY}_${END_HOUR}:00:00', '${END_YEAR}-${END_MONTH}-${END_DAY}_${END_HOUR}:00:00'
+ max_dom              = ${max_dom}
+ start_date           = ${WPS_START_DATES}
+ end_date             = ${WPS_END_DATES}
  interval_seconds     = 21600
  io_form_geogrid      = 2
  debug_level          = 0
 /
 
 &geogrid
- parent_id            = 1, 1
- parent_grid_ratio    = 1, ${WRF_PARENT_GRID_RATIO:-3}
- i_parent_start       = 1, ${WRF_I_PARENT_START:-6}
- j_parent_start       = 1, ${WRF_J_PARENT_START:-6}
- e_we                 = ${WRF_E_WE_D01:-21}, ${WRF_E_WE_D02:-31}
- e_sn                 = ${WRF_E_SN_D01:-19}, ${WRF_E_SN_D02:-25}
- geog_data_res        = 'default', 'default'
+ parent_id            = ${WPS_PARENT_IDS}
+ parent_grid_ratio    = ${WPS_GRID_RATIOS}
+ i_parent_start       = ${WPS_I_STARTS}
+ j_parent_start       = ${WPS_J_STARTS}
+ e_we                 = ${WPS_E_WE}
+ e_sn                 = ${WPS_E_SN}
+ geog_data_res        = ${WPS_GEOG_RES}
  dx                   = ${WRF_DX_D01:-9000}
  dy                   = ${WRF_DY_D01:-9000}
  map_proj             = 'lambert'
@@ -494,13 +747,42 @@ WPS_EOF
     check_status "创建namelist.wps" || exit 1
     log_info "namelist.wps创建完成"
 
-    # 3.2 链接模拟时段对应的ERA5数据
-    log_info "链接模拟时段对应的ERA5数据..."
+    # 3.2 链接模拟时段对应的数据
     local link_count=0
+    if [ "${WRF_DATA_SOURCE:-era5}" = "gfs" ]; then
+        log_info "链接GFS缓存数据..."
+        local sim_hour=${START_HOUR}
+        local gfs_hour="00"
+        for ch in 18 12 06 00; do
+            if [ "${sim_hour}" -ge "${ch}" ]; then
+                gfs_hour="${ch}"
+                break
+            fi
+        done
+        gfs_hour=$(fmt2 "$gfs_hour")
+        local gfs_date="${START_YEAR}${START_MONTH}${START_DAY}"
+        local gfs_dir="${USER_HOME}/Data/GFS/${gfs_date}${gfs_hour}"
+        if [ ! -d "$gfs_dir" ]; then
+            log_error "GFS缓存目录不存在: ${gfs_dir}"
+            exit 1
+        fi
+        for file in "${gfs_dir}"/gfs.t${gfs_hour}z.pgrb2.0p25.f*; do
+            if [ -f "$file" ]; then
+                ln -sf "$file" "$(basename "$file")"
+                link_count=$((link_count + 1))
+            fi
+        done
+        log_info "共链接 ${link_count} 个GFS文件"
+        if [ "$link_count" -eq 0 ]; then
+            log_error "没有找到GFS缓存文件: ${gfs_dir}"
+            exit 1
+        fi
+    else
+        log_info "链接模拟时段对应的ERA5数据..."
 
-    # 遍历年份/月份目录，链接与模拟时段匹配的数据
-    local cur_year=$START_YEAR
-    while [ "$cur_year" -le "$END_YEAR" ]; do
+        # 遍历年份/月份目录，链接与模拟时段匹配的数据
+        local cur_year=$START_YEAR
+        while [ "$cur_year" -le "$END_YEAR" ]; do
         local start_m=$((10#$START_MONTH))
         local end_m=$((10#$END_MONTH))
         if [ "$cur_year" -eq "$START_YEAR" ] && [ "$cur_year" -eq "$END_YEAR" ]; then
@@ -520,7 +802,7 @@ WPS_EOF
 
         local cur_month=$first_month
         while [ "$cur_month" -le "$last_month" ]; do
-            local month_str=$(printf "%02d" $cur_month)
+            local month_str=$(fmt2 "$cur_month")
             local data_dir="${ERA5_DATA_DIR}/${cur_year}/${month_str}"
             if [ -d "$data_dir" ]; then
                 log_info "  链接 ${cur_year}/${month_str} 的数据..."
@@ -535,14 +817,15 @@ WPS_EOF
             fi
             cur_month=$((cur_month + 1))
         done
-        cur_year=$((cur_year + 1))
-    done
+            cur_year=$((cur_year + 1))
+        done
 
-    log_info "共链接 ${link_count} 个数据文件"
-    if [ "$link_count" -eq 0 ]; then
-        log_error "没有找到模拟时段对应的ERA5数据！"
-        log_error "请确认 ${ERA5_DATA_DIR}/ 下是否有对应年月的数据"
-        exit 1
+        log_info "共链接 ${link_count} 个数据文件"
+        if [ "$link_count" -eq 0 ]; then
+            log_error "没有找到模拟时段对应的ERA5数据！"
+            log_error "请确认 ${ERA5_DATA_DIR}/ 下是否有对应年月的数据"
+            exit 1
+        fi
     fi
     log_info "当前目录中的GRIB文件:"
     ls -lh *.grb* *.grib* *.nc 2>/dev/null | head -10
@@ -572,7 +855,7 @@ WPS_EOF
     if [ -f "link_grib.csh" ]; then
         # 只传递实际的GRIB文件，避免链接到 . 和 ..
         local grib_files=()
-        for f in *.grb *.grib *.grb2 *.grib2 *.pgrb2 *.GRB *.GRIB; do
+        for f in *.grb *.grib *.grb2 *.grib2 *.pgrb2 *pgrb2* *.GRB *.GRIB; do
             if [ -f "$f" ]; then
                 grib_files+=("$f")
             fi
@@ -674,21 +957,45 @@ step4_wrf_running() {
     cd ${WRF_WORK_DIR}/run
     log_info "当前工作目录: $(pwd)"
 
+    local max_dom=${WRF_MAX_DOM:-2}
+    local WRF_GRID_RATIOS
+    WRF_GRID_RATIOS=$(csv_grid_ratios)
+    for lvl in $(seq 2 "$max_dom"); do
+        local parent_dx child_dx
+        parent_dx=$(domain_value "WRF_DX" $((lvl - 1)) 27000)
+        child_dx=$(domain_value "WRF_DX" "$lvl" 9000)
+        if [ "$child_dx" -le 0 ] || [ $(( parent_dx % child_dx )) -ne 0 ]; then
+            log_error "无效嵌套分辨率: D0$((lvl - 1))=${parent_dx}m, D0${lvl}=${child_dx}m"
+            exit 1
+        fi
+    done
+    log_info "WRF嵌套层数: ${max_dom}, parent_grid_ratio: ${WRF_GRID_RATIOS}"
+
     # 4.1 链接WPS生成的met_em文件
     log_info "链接WPS输出文件到WRF运行目录..."
     ln -sf ${WPS_WORK_DIR}/met_em.* .
     log_info "met_em文件链接完成:"
     ls -lh met_em.d0* 2>/dev/null
 
-    # 4.2 动态计算运行时长 (end - start)
+    # 4.2 动态计算运行时长 (end - start)，跨平台 date
     log_info "计算运行时长..."
-    start_epoch=$(date -d "${START_YEAR}-${START_MONTH}-${START_DAY} ${START_HOUR}:00:00" +%s)
-    end_epoch=$(date -d "${END_YEAR}-${END_MONTH}-${END_DAY} ${END_HOUR}:00:00" +%s)
-    diff_seconds=$((end_epoch - start_epoch))
-    RUN_DAYS=$((diff_seconds / 86400))
-    RUN_HOURS=$(((diff_seconds % 86400) / 3600))
-    RUN_MINUTES=$(((diff_seconds % 3600) / 60))
-    RUN_SECONDS=$((diff_seconds % 60))
+    start_epoch=$(date_to_epoch "${START_YEAR}-${START_MONTH}-${START_DAY} ${START_HOUR}:00:00")
+    end_epoch=$(date_to_epoch "${END_YEAR}-${END_MONTH}-${END_DAY} ${END_HOUR}:00:00")
+    if [ "${start_epoch}" = "0" ] || [ "${end_epoch}" = "0" ]; then
+        # date_to_epoch 失败时回退：用日期差值估算天数
+        RUN_DAYS=$(( (END_YEAR - START_YEAR) * 365 + (END_MONTH - START_MONTH) * 30 + (END_DAY - START_DAY) ))
+        RUN_HOURS=$(( END_HOUR - START_HOUR ))
+        RUN_MINUTES=0
+        RUN_SECONDS=0
+        diff_seconds=$(( RUN_DAYS * 86400 + RUN_HOURS * 3600 ))
+        log_warn "日期计算回退到估算模式: ${RUN_DAYS}天 ${RUN_HOURS}时"
+    else
+        diff_seconds=$((end_epoch - start_epoch))
+        RUN_DAYS=$((diff_seconds / 86400))
+        RUN_HOURS=$(((diff_seconds % 86400) / 3600))
+        RUN_MINUTES=$(((diff_seconds % 3600) / 60))
+        RUN_SECONDS=$((diff_seconds % 60))
+    fi
     log_info "运行时长: ${RUN_DAYS}天 ${RUN_HOURS}时 ${RUN_MINUTES}分 ${RUN_SECONDS}秒 (${diff_seconds}s)"
 
     # 4.3 动态计算 time_step (CFL: time_step ≤ 6×dx(km)，取 5×dx 更稳健)
@@ -699,28 +1006,63 @@ step4_wrf_running() {
 
     # 4.4 创建namelist.input配置文件
     log_info "创建namelist.input配置文件..."
+    local WRF_START_YEARS WRF_START_MONTHS WRF_START_DAYS WRF_START_HOURS
+    local WRF_END_YEARS WRF_END_MONTHS WRF_END_DAYS WRF_END_HOURS
+    local WRF_BOOL_TRUE WRF_HISTORY WRF_E_WE WRF_E_SN WRF_E_VERT WRF_DX_CSV WRF_DY_CSV
+    local WRF_GRID_IDS WRF_PARENT_IDS WRF_I_STARTS WRF_J_STARTS WRF_SPECIFIED WRF_NESTED
+    local WRF_MP WRF_CU WRF_RA_LW WRF_RA_SW WRF_PBL WRF_SFCLAY WRF_SURFACE WRF_RADT WRF_URBAN
+    WRF_START_YEARS=$(csv_repeat "${START_YEAR}")
+    WRF_START_MONTHS=$(csv_repeat "${START_MONTH}")
+    WRF_START_DAYS=$(csv_repeat "${START_DAY}")
+    WRF_START_HOURS=$(csv_repeat "${START_HOUR}")
+    WRF_END_YEARS=$(csv_repeat "${END_YEAR}")
+    WRF_END_MONTHS=$(csv_repeat "${END_MONTH}")
+    WRF_END_DAYS=$(csv_repeat "${END_DAY}")
+    WRF_END_HOURS=$(csv_repeat "${END_HOUR}")
+    WRF_BOOL_TRUE=$(csv_repeat ".true.")
+    WRF_HISTORY=$(csv_repeat "60")
+    WRF_E_WE=$(csv_join_domains WRF_E_WE 100)
+    WRF_E_SN=$(csv_join_domains WRF_E_SN 80)
+    WRF_E_VERT=$(csv_repeat "38")
+    WRF_DX_CSV=$(csv_join_domains WRF_DX 27000)
+    WRF_DY_CSV=$(csv_join_domains WRF_DY 27000)
+    WRF_GRID_IDS=$(csv_grid_ids)
+    WRF_PARENT_IDS=$(csv_parent_ids_wrf)
+    WRF_I_STARTS=$(csv_parent_starts i)
+    WRF_J_STARTS=$(csv_parent_starts j)
+    WRF_SPECIFIED=$(csv_nested_flags ".true." ".false.")
+    WRF_NESTED=$(csv_nested_flags ".false." ".true.")
+    WRF_MP=$(csv_repeat "${WRF_MP_PHYSICS:-8}")
+    WRF_CU=$(csv_repeat "${WRF_CU_PHYSICS:-0}")
+    WRF_RA_LW=$(csv_repeat "${WRF_RA_LW_PHYSICS:-4}")
+    WRF_RA_SW=$(csv_repeat "${WRF_RA_SW_PHYSICS:-4}")
+    WRF_PBL=$(csv_repeat "${WRF_BL_PBL_PHYSICS:-1}")
+    WRF_SFCLAY=$(csv_repeat "${WRF_SF_SFCLAY_PHYSICS:-1}")
+    WRF_SURFACE=$(csv_repeat "${WRF_SF_SURFACE_PHYSICS:-2}")
+    WRF_RADT=$(csv_repeat "${WRF_RADT:-5}")
+    WRF_URBAN=$(csv_repeat "${WRF_SF_URBAN_PHYSICS:-0}")
     cat > namelist.input << WRF_EOF
 &time_control
  run_days                            = ${RUN_DAYS},
  run_hours                           = ${RUN_HOURS},
  run_minutes                         = ${RUN_MINUTES},
  run_seconds                         = ${RUN_SECONDS},
- start_year                          = ${START_YEAR}, ${START_YEAR},
- start_month                         = ${START_MONTH}, ${START_MONTH},
- start_day                           = ${START_DAY}, ${START_DAY},
- start_hour                          = ${START_HOUR}, ${START_HOUR},
+ start_year                          = ${WRF_START_YEARS},
+ start_month                         = ${WRF_START_MONTHS},
+ start_day                           = ${WRF_START_DAYS},
+ start_hour                          = ${WRF_START_HOURS},
  start_minute                        = 00, 00,
  start_second                        = 00, 00,
- end_year                            = ${END_YEAR}, ${END_YEAR},
- end_month                           = ${END_MONTH}, ${END_MONTH},
- end_day                             = ${END_DAY}, ${END_DAY},
- end_hour                            = ${END_HOUR}, ${END_HOUR},
+ end_year                            = ${WRF_END_YEARS},
+ end_month                           = ${WRF_END_MONTHS},
+ end_day                             = ${WRF_END_DAYS},
+ end_hour                            = ${WRF_END_HOURS},
  end_minute                          = 00, 00,
  end_second                          = 00, 00,
  interval_seconds                    = 21600,
- input_from_file                     = .true., .true.,
- history_interval                    = 60, 60,
- frames_per_outfile                  = 1, 1,
+ input_from_file                     = ${WRF_BOOL_TRUE},
+ history_interval                    = ${WRF_HISTORY},
+ frames_per_outfile                  = $(csv_repeat "1"),
  restart                             = .false.,
  restart_interval                    = 7200,
  io_form_history                     = 2,
@@ -734,41 +1076,41 @@ step4_wrf_running() {
  time_step                           = ${TIME_STEP},
  time_step_fract_num                 = 0,
  time_step_fract_den                 = 1,
- max_dom                             = ${WRF_MAX_DOM:-2},
- e_we                                = ${WRF_E_WE_D01:-21}, ${WRF_E_WE_D02:-31},
- e_sn                                = ${WRF_E_SN_D01:-19}, ${WRF_E_SN_D02:-25},
- e_vert                              = 38, 38,
+ max_dom                             = ${max_dom},
+ e_we                                = ${WRF_E_WE},
+ e_sn                                = ${WRF_E_SN},
+ e_vert                              = ${WRF_E_VERT},
  p_top_requested                     = 5000,
  num_metgrid_levels                  = ${WRF_NUM_METGRID_LEVELS:-38},
  num_metgrid_soil_levels             = 4,
- dx                                  = ${WRF_DX_D01:-9000}, ${WRF_DX_D02:-3000},
- dy                                  = ${WRF_DY_D01:-9000}, ${WRF_DY_D02:-3000},
- grid_id                             = 1, 2,
- parent_id                           = 0, 1,
- i_parent_start                      = 1, ${WRF_I_PARENT_START:-6},
- j_parent_start                      = 1, ${WRF_J_PARENT_START:-6},
- parent_grid_ratio                   = 1, ${WRF_PARENT_GRID_RATIO:-3},
- parent_time_step_ratio              = 1, ${WRF_PARENT_TIME_STEP_RATIO:-3},
+ dx                                  = ${WRF_DX_CSV},
+ dy                                  = ${WRF_DY_CSV},
+ grid_id                             = ${WRF_GRID_IDS},
+ parent_id                           = ${WRF_PARENT_IDS},
+ i_parent_start                      = ${WRF_I_STARTS},
+ j_parent_start                      = ${WRF_J_STARTS},
+ parent_grid_ratio                   = ${WRF_GRID_RATIOS},
+ parent_time_step_ratio              = ${WRF_GRID_RATIOS},
  feedback                            = 1,
  smooth_option                       = 0
  /
 
 &physics
- mp_physics                          = ${WRF_MP_PHYSICS:-8}, ${WRF_MP_PHYSICS:-8},
- cu_physics                          = ${WRF_CU_PHYSICS:-0}, ${WRF_CU_PHYSICS:-0},
- ra_lw_physics                       = ${WRF_RA_LW_PHYSICS:-4}, ${WRF_RA_LW_PHYSICS:-4},
- ra_sw_physics                       = ${WRF_RA_SW_PHYSICS:-4}, ${WRF_RA_SW_PHYSICS:-4},
- bl_pbl_physics                      = ${WRF_BL_PBL_PHYSICS:-1}, ${WRF_BL_PBL_PHYSICS:-1},
- sf_sfclay_physics                   = ${WRF_SF_SFCLAY_PHYSICS:-1}, ${WRF_SF_SFCLAY_PHYSICS:-1},
- sf_surface_physics                  = ${WRF_SF_SURFACE_PHYSICS:-2}, ${WRF_SF_SURFACE_PHYSICS:-2},
- radt                                = ${WRF_RADT:-5}, ${WRF_RADT:-5},
+ mp_physics                          = ${WRF_MP},
+ cu_physics                          = ${WRF_CU},
+ ra_lw_physics                       = ${WRF_RA_LW},
+ ra_sw_physics                       = ${WRF_RA_SW},
+ bl_pbl_physics                      = ${WRF_PBL},
+ sf_sfclay_physics                   = ${WRF_SFCLAY},
+ sf_surface_physics                  = ${WRF_SURFACE},
+ radt                                = ${WRF_RADT},
  isfflx                              = 1,
  ifsnow                              = 0,
  icloud                              = 1,
  surface_input_source                = 1,
  num_soil_layers                     = ${WRF_NUM_SOIL_LAYERS:-4},
  num_land_cat                        = ${WRF_NUM_LAND_CAT:-21},
- sf_urban_physics                    = ${WRF_SF_URBAN_PHYSICS:-0}, ${WRF_SF_URBAN_PHYSICS:-0}
+ sf_urban_physics                    = ${WRF_URBAN}
  /
 
 &dynamics
@@ -776,16 +1118,16 @@ step4_wrf_running() {
  w_damping                           = 0,
  diff_opt                            = 1,
  km_opt                              = 4,
- non_hydrostatic                     = .true., .true.,
- moist_adv_opt                       = 1, 1,
- scalar_adv_opt                      = 1, 1,
+ non_hydrostatic                     = ${WRF_BOOL_TRUE},
+ moist_adv_opt                       = $(csv_repeat "1"),
+ scalar_adv_opt                      = $(csv_repeat "1"),
  gwd_opt                             = 0
  /
 
 &bdy_control
  spec_bdy_width                      = 5,
- specified                           = .true., .false.,
- nested                              = .false., .true.
+ specified                           = ${WRF_SPECIFIED},
+ nested                              = ${WRF_NESTED}
  /
 
 &grib2
@@ -816,7 +1158,8 @@ WRF_EOF
 
     # 检查real.exe输出
     log_info "检查real.exe输出文件..."
-    for file in wrfinput_d01 wrfinput_d02 wrfbdy_d01; do
+    for lvl in $(seq 1 "$max_dom"); do
+        file=$(printf "wrfinput_d%02d" "$lvl")
         if [ -f "$file" ]; then
             log_info "  ✓ 找到: $file"
         else
@@ -824,6 +1167,10 @@ WRF_EOF
             exit 1
         fi
     done
+    if [ ! -f "wrfbdy_d01" ]; then
+        log_error "  ✗ 缺失: wrfbdy_d01"
+        exit 1
+    fi
 
     # 4.6 运行wrf.exe
     log_info "运行wrf.exe (开始数值模拟)..."
@@ -845,8 +1192,10 @@ WRF_EOF
     log_info "检查WRF模拟结果..."
     if ls wrfout_d01_* 1> /dev/null 2>&1; then
         log_info "成功生成的WRF输出文件:"
-        ls -lh wrfout_d01_*
-        ls -lh wrfout_d02_* 2>/dev/null
+        for lvl in $(seq 1 "$max_dom"); do
+            dom=$(printf "d%02d" "$lvl")
+            ls -lh wrfout_${dom}_* 2>/dev/null || log_warn "未找到 wrfout_${dom}_*"
+        done
     else
         log_error "未生成wrfout文件，模拟可能失败"
         log_error "请检查wrf.log文件"
@@ -860,6 +1209,9 @@ WRF_EOF
 # 主程序
 #===============================================================================
 main() {
+    load_task_config
+    STAGE_STATUS_FILE="${WORK_DIR}/stage_status_${TASK_TAG}.jsonl"
+    : > "$STAGE_STATUS_FILE" 2>/dev/null || true
     echo -e "${BLUE}"
     echo "╔═══════════════════════════════════════════════════════════════════╗"
     echo "║                                                                   ║"
@@ -886,22 +1238,32 @@ main() {
 
     # 记录开始时间
     local start_time=$(date +%s)
+    write_stage "prepare" "running" "任务开始"
 
-    # 预计算 epoch 时间戳 (GFS 下载和 run_days 计算依赖)
-    START_EPOCH=$(date -d "${START_YEAR}-${START_MONTH}-${START_DAY} ${START_HOUR}:00:00" +%s)
-    END_EPOCH=$(date -d "${END_YEAR}-${END_MONTH}-${END_DAY} ${END_HOUR}:00:00" +%s)
+    # 预计算 epoch 时间戳 (跨平台，GFS 下载和 run_days 计算依赖)
+    START_EPOCH=$(date_to_epoch "${START_YEAR}-${START_MONTH}-${START_DAY} ${START_HOUR}:00:00")
+    END_EPOCH=$(date_to_epoch "${END_YEAR}-${END_MONTH}-${END_DAY} ${END_HOUR}:00:00")
 
     # 执行各个步骤 (根据数据源分发)
     if [ "${WRF_DATA_SOURCE:-era5}" = "gfs" ]; then
-        log_info "数据源: GFS (NOMADS)"
+        log_info "数据源: GFS"
+        write_stage "data" "running" "准备GFS数据"
         step1_gfs_data_preparation
     else
         log_info "数据源: ERA5"
+        write_stage "data" "running" "准备ERA5数据"
         step1_data_preparation
     fi
+    write_stage "data" "done" "数据准备完成"
+    write_stage "workspace" "running" "创建工作目录"
     step2_environment_setup
+    write_stage "workspace" "done" "工作目录完成"
+    write_stage "wps" "running" "运行WPS"
     step3_wps_processing
+    write_stage "wps" "done" "WPS完成"
+    write_stage "wrf" "running" "运行real/wrf"
     step4_wrf_running
+    write_stage "wrf" "done" "WRF完成"
 
     # 计算总耗时
     local end_time=$(date +%s)
@@ -933,12 +1295,17 @@ main() {
     # 保存完整日志
     cp ${WPS_WORK_DIR}/*.log ${LOGS_DIR}/ 2>/dev/null
     cp ${WRF_WORK_DIR}/run/*.log ${LOGS_DIR}/ 2>/dev/null
+    cp "${WORK_DIR}/stage_status_${TASK_TAG}.jsonl" "${LOGS_DIR}/" 2>/dev/null
+    cp "${WORK_DIR}/wrf_nohup_${TASK_TAG}.log" "${LOGS_DIR}/" 2>/dev/null
+    cp "${WORK_DIR}/wrf_run_${TASK_TAG}.log" "${LOGS_DIR}/" 2>/dev/null
     log_info "所有日志已保存至: ${LOGS_DIR}/"
+    write_stage "done" "done" "所有步骤成功完成"
 }
 
 #===============================================================================
 # 脚本入口
 #===============================================================================
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    trap 'write_stage "failed" "error" "脚本在第 ${LINENO} 行失败"' ERR
     main "$@"
 fi

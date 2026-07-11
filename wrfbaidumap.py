@@ -11,7 +11,7 @@ from pyproj import Transformer
 class WRFVisualizer:
     def __init__(self, api_key=''):
         self.current_data = {}
-        self.api_key = api_key or '68jOM2M5FcMvsrgiGnZsh7kG3u6Uv2yv'
+        self.api_key = api_key
         # 颜色方案配置：每种气象变量使用对应的专业配色
         self.color_schemes = {
             'temperature': {
@@ -445,10 +445,6 @@ class WRFVisualizer:
             sampled_lons[1:, 1:], sampled_lons[1:, :-1]
         ], axis=-1)  # shape: (rows-1, cols-1, 4)
 
-        # 批量转换为百度坐标
-        bd_lons, bd_lats = self.wgs84_to_bd09(corners_lon, corners_lat)
-        # shape: (rows-1, cols-1, 4)
-
         # 构建多边形列表
         num_rows, num_cols = corners_lat.shape[0], corners_lat.shape[1]
         polygons = []
@@ -460,7 +456,7 @@ class WRFVisualizer:
                 center_lon = np.mean(corners_lon[i, j])
 
                 polygons.append({
-                    'points': [[float(bd_lons[i, j, k]), float(bd_lats[i, j, k])] for k in range(4)],
+                    'points': [[float(corners_lon[i, j, k]), float(corners_lat[i, j, k])] for k in range(4)],
                     'center_lat': float(center_lat),
                     'center_lon': float(center_lon),
                     'grid_i': i,
@@ -473,7 +469,7 @@ class WRFVisualizer:
         return polygons
 
     def generate_visualization(self, sample_step=None, output_dir='./outdata'):
-        """生成完整的百度地图可视化HTML"""
+        """生成完整的地图可视化HTML"""
         if not self.current_data or not self.current_data['variables']:
             print("无可用数据")
             return None
@@ -660,11 +656,10 @@ class WRFVisualizer:
                 'color_scheme': var_info['color_scheme']
             }
 
-        # 计算中心点（百度坐标系）
+        # 计算中心点（WGS84）
         centers = [g['center_lon'] for g in grid_polygons]
-        center_lon = float(np.mean(centers))
-        center_lat = float(np.mean([g['center_lat'] for g in grid_polygons]))
-        bd_center_lon, bd_center_lat = self.wgs84_to_bd09(center_lon, center_lat)
+        center_lon = round(float(np.mean(centers)), 6)
+        center_lat = round(float(np.mean([g['center_lat'] for g in grid_polygons])), 6)
 
         # 清理多边形数据（确保 JSON 可序列化）
         clean_polygons = []
@@ -686,7 +681,8 @@ class WRFVisualizer:
             json.dump(var_time_data, f)
 
         meta = {
-            'center': [bd_center_lon, bd_center_lat],
+            'center': [center_lon, center_lat],
+            'coordinate_system': 'wgs84',
             'default_var': list(var_time_data.keys())[0],
             'time_labels': self.current_data['time_info']['times'],
             'num_times': len(self.current_data['time_info']['times']),
@@ -709,16 +705,16 @@ class WRFVisualizer:
 
         default_var = list(var_time_data.keys())[0]
 
-        # 计算地图中心点
+        # 计算地图中心点（WGS84）
         centers = [g['center_lon'] for g in grid_polygons]
         center_lon, center_lat = np.mean(centers), np.mean([g['center_lat'] for g in grid_polygons])
-        bd_center_lon, bd_center_lat = self.wgs84_to_bd09(center_lon, center_lat)
 
         html = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
     <title>WRF气象数据可视化 - {self.current_data['file_name']}</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
     <style>
         #mapContainer {{ width: 100%; height: 700px; }}
         .info, .control-panel {{ padding: 10px; background: #f5f5f5; border-bottom: 1px solid #ccc; }}
@@ -738,7 +734,7 @@ class WRFVisualizer:
 </head>
 <body>
     <div class="info">
-        <h3>WRF气象数据可视化 - 百度地图</h3>
+        <h3>WRF气象数据可视化</h3>
         <p><strong>文件:</strong> {self.current_data['file_name']} | <strong>采样步长:</strong> {sample_step} | <strong>时间步:</strong> {num_times}</p>
     </div>
     <div class="control-panel">
@@ -757,7 +753,7 @@ class WRFVisualizer:
         {self.generate_color_gradient(default_var)}
         <div id="legendValues" style="text-align:center; margin-top:5px;">范围: {var_time_data[default_var]['min']:.2f} ~ {var_time_data[default_var]['max']:.2f}</div>
     </div>
-    <script src="https://api.map.baidu.com/api?v=3.0&ak={self.api_key}"></script>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script>
         const gridData = {json.dumps(grid_polygons)};
         const varData = {json.dumps(var_time_data)};
@@ -769,10 +765,11 @@ class WRFVisualizer:
         let overlays = [];
         let animInterval = null;
 
-        const map = new BMap.Map("mapContainer");
-        map.centerAndZoom(new BMap.Point({bd_center_lon}, {bd_center_lat}), 10);
-        map.enableScrollWheelZoom(true);
-        map.addControl(new BMap.NavigationControl());
+        const map = L.map("mapContainer").setView([{center_lat}, {center_lon}], 9);
+        L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
+            maxZoom: 18,
+            attribution: '&copy; OpenStreetMap contributors',
+        }}).addTo(map);
 
         function getColor(value, variable) {{
             const info = varData[variable];
@@ -812,39 +809,36 @@ class WRFVisualizer:
 
         function locateMap() {{
             const points = [];
-            gridData.forEach(g => g.points.forEach(p => points.push(new BMap.Point(p[0], p[1]))));
-            if (points.length) map.setViewport(points);
+            gridData.forEach(g => g.points.forEach(p => points.push([p[1], p[0]])));
+            if (points.length) map.fitBounds(points);
         }}
 
         function drawGrids() {{
-            overlays.forEach(o => map.removeOverlay(o));
+            overlays.forEach(o => map.removeLayer(o));
             overlays = [];
             const values = varData[currentVar].all_times_values[currentTime];
             if (!values) return;
             gridData.forEach((grid, idx) => {{
                 const color = getColor(values[idx], currentVar);
-                const points = grid.points.map(p => new BMap.Point(p[0], p[1]));
-                const poly = new BMap.Polygon(points, {{
-                    strokeColor: color, strokeWeight: 1, strokeOpacity: 0.8,
+                const points = grid.points.map(p => [p[1], p[0]]);
+                const poly = L.polygon(points, {{
+                    color: color, weight: 1, opacity: 0.8,
                     fillColor: color, fillOpacity: 0.6
                 }});
-                poly.addEventListener('click', () => {{
-                    const infoWin = new BMap.InfoWindow(`
+                poly.bindPopup(`
                         <div style="min-width:200px;">
                             <b>${{currentVar}}</b>: ${{values[idx].toFixed(2)}} ${{varData[currentVar].units}}<br>
                             <b>位置</b>: (${{grid.center_lat.toFixed(2)}}°N, ${{grid.center_lon.toFixed(2)}}°E)
                         </div>
                     `);
-                    map.openInfoWindow(infoWin, poly.getBounds().getCenter());
-                }});
-                map.addOverlay(poly);
+                poly.addTo(map);
                 overlays.push(poly);
             }});
         }}
 
         function toggleDisplay() {{
             if (overlays.length) {{
-                overlays.forEach(o => map.removeOverlay(o));
+                overlays.forEach(o => map.removeLayer(o));
                 overlays = [];
             }} else drawGrids();
         }}
@@ -899,13 +893,13 @@ def main():
     parser.add_argument('--output', '-o', default='./outdata',
                         help='输出目录 (默认: ./outdata)')
     parser.add_argument('--format', '-f', choices=['html', 'geojson'], default='html',
-                        help='输出格式: html (百度地图可视化) 或 geojson (GeoJSON文件) (默认: html)')
+                        help='输出格式: html (地图可视化) 或 geojson (GeoJSON文件) (默认: html)')
     parser.add_argument('--stride', '-s', type=int, default=None,
                         help='GeoJSON模式下的采样步长 (默认: 自动计算)')
     parser.add_argument('--sample-step', '-S', type=int, default=None,
                         help='HTML模式下的网格采样步长 (默认: 自动计算)')
-    parser.add_argument('--api-key', '-k', default=os.environ.get('BAIDU_MAP_AK', ''),
-                        help='百度地图API Key (HTML模式, 默认: 环境变量 BAIDU_MAP_AK)')
+    parser.add_argument('--api-key', '-k', default='',
+                        help='兼容旧参数，当前 Leaflet HTML 模式不需要 API Key')
     args = parser.parse_args()
 
     visualizer = WRFVisualizer(api_key=args.api_key)

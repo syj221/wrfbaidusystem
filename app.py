@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""WRF 百度地图可视化系统 - Web 前端"""
+"""WRF 气象数据 Web 可视化系统"""
 
 import json
+import hashlib
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -14,6 +18,7 @@ from pathlib import Path
 
 import pexpect
 from flask import Flask, jsonify, render_template, render_template_string, request, Response, send_file
+from werkzeug.exceptions import HTTPException
 
 # 项目路径
 BASE_DIR = Path(__file__).parent
@@ -21,6 +26,7 @@ WRFOUT_DIR = BASE_DIR / "wrfoutdata"
 OUTPUT_DIR = BASE_DIR / "outdata"
 VIZ_SCRIPT = BASE_DIR / "wrfbaidumap.py"
 WRF_SH = BASE_DIR / "wrf.sh"
+DOMAIN_RE = re.compile(r"^d0[1-4]$")
 
 # 默认参数（对应现有 wrfout 数据）
 DEFAULT_PARAMS = {
@@ -164,6 +170,18 @@ tasks_lock = threading.Lock()
 
 app = Flask(__name__)
 
+
+@app.errorhandler(Exception)
+def json_error_response(exc):
+    """API 和提交接口始终返回 JSON 错误，避免前端解析到 HTML 错误页。"""
+    if request.path == "/submit" or request.path.startswith("/api/"):
+        status = exc.code if isinstance(exc, HTTPException) else 500
+        message = exc.description if isinstance(exc, HTTPException) else str(exc)
+        return jsonify({"error": message or "服务器内部错误"}), status
+    if isinstance(exc, HTTPException):
+        return exc
+    raise exc
+
 # === HTML 模板 ===
 
 INDEX_HTML = r"""<!DOCTYPE html>
@@ -172,276 +190,280 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WRF 气象数据可视化系统</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f0f2f5; color: #333; }
-.header { background: linear-gradient(135deg, #1a73e8, #0d47a1); color: white; padding: 20px; text-align: center; }
-.header h1 { font-size: 24px; margin-bottom: 5px; }
-.header p { font-size: 14px; opacity: 0.9; }
-.layout { display: flex; gap: 20px; max-width: 1200px; margin: 20px auto; padding: 0 15px; align-items: flex-start; }
+.header { background: linear-gradient(135deg, #1a73e8, #0d47a1); color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+.header h1 { font-size: 20px; }
+.header p { font-size: 13px; opacity: .85; }
+.header-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.layout { display: flex; gap: 20px; max-width: 1400px; margin: 15px auto; padding: 0 15px; align-items: flex-start; }
 .main { flex: 1; min-width: 0; }
 .sidebar { width: 300px; flex-shrink: 0; }
-.card { background: white; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); padding: 24px; margin-bottom: 20px; }
-.card h2 { font-size: 18px; margin-bottom: 16px; color: #1a73e8; border-bottom: 2px solid #e8eaf6; padding-bottom: 8px; }
-/* 历史任务 */
-.hist-item { display: block; padding: 10px 14px; border-radius: 8px; margin-bottom: 8px; background: #f8f9fa; border: 1px solid #eee; cursor: pointer; transition: all .2s; text-decoration: none; color: inherit; }
-.hist-item:hover { background: #e3f2fd; border-color: #1a73e8; }
-.hist-item .h-date { font-size: 13px; font-weight: 600; color: #333; }
-.hist-item .h-coord { font-size: 12px; color: #666; margin-top: 2px; }
-.hist-item .h-status { font-size: 11px; margin-top: 4px; display: inline-block; padding: 1px 8px; border-radius: 10px; }
-.hist-item .h-status.ok { background: #e8f5e9; color: #2e7d32; }
-.hist-item .h-status.wait { background: #fff3e0; color: #e65100; }
-.hist-empty { text-align: center; color: #999; font-size: 13px; padding: 20px 0; }
-@media (max-width: 1000px) { .layout { flex-direction: column; } .sidebar { width: auto; } }
+.card { background: #fff; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.1); padding: 20px; margin-bottom: 15px; }
+.card h2 { font-size: 16px; color: #1a73e8; border-bottom: 2px solid #e8eaf6; padding-bottom: 8px; margin-bottom: 12px; }
 .form-row { display: flex; gap: 12px; margin-bottom: 12px; }
 .form-group { flex: 1; }
 .form-group label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 4px; color: #555; }
 .form-group input, .form-group select { width: 100%; padding: 8px 10px; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; }
-.form-group input:focus { border-color: #1a73e8; outline: none; box-shadow: 0 0 0 2px rgba(26,115,232,0.2); }
-.btn { display: inline-flex; align-items: center; gap: 8px; padding: 10px 24px; font-size: 15px; font-weight: 600; border: none; border-radius: 8px; cursor: pointer; transition: all .2s; }
-.btn-primary { background: #1a73e8; color: white; }
+.form-group input:focus, .form-group select:focus { border-color: #1a73e8; outline: none; box-shadow: 0 0 0 2px rgba(26,115,232,.2); }
+.btn { padding: 10px 24px; border-radius: 8px; font-size: 15px; font-weight: 600; border: none; cursor: pointer; transition: all .2s; }
+.btn-primary { background: #1a73e8; color: #fff; }
 .btn-primary:hover { background: #1557b0; }
 .btn-primary:disabled { background: #93b8f0; cursor: not-allowed; }
 .btn-secondary { background: #e8eaf6; color: #333; }
 .btn-secondary:hover { background: #c5cae9; }
+.btn-danger { background: #e53935; color: #fff; }
+.btn-danger:hover { background: #c62828; }
 .actions { display: flex; gap: 12px; align-items: center; margin-top: 16px; }
-.actions .hint { font-size: 12px; color: #999; }
-
-/* 状态面板 */
-.status-panel { display: none; }
-.status-panel.active { display: block; }
-.steps { list-style: none; margin: 16px 0; }
-.steps li { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 8px; margin-bottom: 6px; background: #f5f5f5; color: #999; transition: all .3s; }
-.steps li.active { background: #e3f2fd; color: #1565c0; font-weight: 600; }
-.steps li.done { background: #e8f5e9; color: #2e7d32; }
-.steps li.error { background: #ffebee; color: #c62828; }
-.step-icon { width: 24px; text-align: center; font-size: 16px; }
-.step-label { flex: 1; }
-.step-log { font-size: 12px; color: #666; font-family: monospace; margin-top: 2px; }
-
-/* 实时日志终端 */
-.terminal { background: #1e1e1e; color: #d4d4d4; border-radius: 8px; padding: 12px 16px; font-family: "SF Mono", "Fira Code", monospace; font-size: 13px; max-height: 300px; overflow-y: auto; margin-top: 12px; line-height: 1.6; display: none; }
-.terminal.active { display: block; }
-.terminal .log-line { white-space: pre-wrap; word-break: break-all; }
-.terminal .log-time { color: #6a9955; }
-.terminal .log-ok { color: #4ec9b0; }
-.terminal .log-warn { color: #dcdcaa; }
-.terminal .log-err { color: #f44747; }
-.terminal .log-cmd { color: #569cd6; }
-
-/* 密码模态框 */
-.modal-overlay { display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.5); z-index: 1000; align-items: center; justify-content: center; }
-.modal-overlay.active { display: flex; }
-.modal { background: white; border-radius: 12px; padding: 28px; max-width: 440px; width: 90%; box-shadow: 0 20px 60px rgba(0,0,0,0.3); }
-.modal h3 { margin-bottom: 12px; font-size: 18px; }
-.modal p { font-size: 14px; color: #666; margin-bottom: 16px; }
-.modal input { width: 100%; padding: 10px 14px; border: 2px solid #ddd; border-radius: 8px; font-size: 16px; margin-bottom: 12px; }
-.modal input:focus { border-color: #1a73e8; outline: none; }
-.modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
-
-/* 地图选择器 */
-.map-card { padding: 10px; }
-#pickMap { width: 100%; height: 360px; border-radius: 8px; border: 1px solid #ddd; cursor: crosshair; }
-.coord-hint { font-size: 12px; color: #666; margin-top: 8px; display: flex; gap: 16px; }
+.hint { font-size: 12px; color: #888; }
+/* Browse view */
+#vizMap { width: 100%; height: 480px; border-radius: 8px; border: 1px solid #ddd; }
+.viz-controls { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.viz-controls select, .viz-controls button { padding: 6px 12px; border-radius: 4px; font-size: 13px; }
+.viz-controls select { border: 1px solid #ccc; }
+.viz-controls button { background: #1a73e8; color: #fff; border: none; cursor: pointer; }
+.viz-spacer { flex: 1 1 auto; min-width: 16px; }
+.viz-info { font-size: 12px; color: #555; white-space: nowrap; }
+.viz-stats { display: none; margin-bottom: 10px; padding: 8px 10px; border: 1px solid #d9e7ff; background: #f7fbff; border-radius: 8px; font-size: 12px; color: #333; line-height: 1.6; }
+.viz-stats.active { display: block; }
+.viz-stats strong { color: #1a73e8; margin-right: 8px; }
+.legend { position: absolute; bottom: 20px; right: 20px; padding: 12px; background: rgba(255,255,255,.95); border-radius: 8px; box-shadow: 0 2px 15px rgba(0,0,0,.2); z-index: 1000; min-width: 180px; font-size: 12px; }
+.legend-title { font-size: 13px; font-weight: 700; margin-bottom: 4px; }
+.color-bar { height: 20px; width: 100%; margin: 4px 0; border-radius: 4px; border: 1px solid #ddd; }
+/* Config view */
+.pick-map { width: 100%; height: 360px; border-radius: 8px; border: 1px solid #ddd; cursor: crosshair; }
+.coord-hint { display: flex; gap: 12px; margin-top: 6px; font-size: 12px; color: #666; }
 .coord-hint span { background: #e3f2fd; padding: 2px 8px; border-radius: 4px; }
-/* 专家面板 */
+/* History */
+.hist-item { display: block; padding: 8px 12px; border: 1px solid #e0e0e0; border-radius: 8px; margin-bottom: 8px; cursor: pointer; transition: all .2s; }
+.hist-item:hover { background: #e3f2fd; border-color: #1a73e8; }
+.hist-item-row { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+.hist-main { flex: 1; min-width: 0; }
+.hist-delete { border: none; background: #ffebee; color: #c62828; border-radius: 6px; padding: 4px 8px; cursor: pointer; font-size: 12px; }
+.hist-delete:hover { background: #ffcdd2; }
+.hist-item .h-date { font-size: 13px; font-weight: 600; }
+.hist-item .h-coord { font-size: 12px; color: #666; }
+.hist-item .h-status { font-size: 11px; display: inline-block; padding: 1px 8px; border-radius: 10px; }
+.hist-item .h-status.ok { background: #e8f5e9; color: #2e7d32; }
+.hist-item .h-status.wait { background: #fff3e0; color: #e65100; }
+.hist-empty { text-align: center; color: #999; font-size: 13px; padding: 20px 0; }
+.running-item { display: block; padding: 8px 12px; border: 1px solid #d9e7ff; background: #f7fbff; border-radius: 8px; margin-bottom: 8px; cursor: pointer; text-decoration: none; color: inherit; }
+.running-item:hover { border-color: #1a73e8; background: #eaf3ff; }
+.running-title { font-size: 13px; font-weight: 700; }
+.running-meta { font-size: 12px; color: #666; margin-top: 2px; }
+/* New task button */
+.new-task-btn { display: block; width: 100%; padding: 12px; background: #e8f5e9; border: 2px dashed #66bb6a; border-radius: 10px; color: #2e7d32; font-size: 15px; font-weight: 600; cursor: pointer; text-align: center; transition: all .2s; margin-top: 12px; }
+.new-task-btn:hover { background: #c8e6c9; }
+/* Status & Steps */
+.steps { list-style: none; padding: 0; }
+.steps li { display: flex; align-items: center; gap: 10px; padding: 8px 12px; margin-bottom: 4px; border-radius: 8px; font-size: 13px; background: #f5f5f5; }
+.steps li.active { background: #e3f2fd; border-left: 4px solid #1a73e8; }
+.steps li.done { background: #e8f5e9; border-left: 4px solid #66bb6a; }
+.steps li.error { background: #ffebee; border-left: 4px solid #e53935; }
+.step-icon { font-size: 16px; width: 24px; text-align: center; }
+.step-label { flex: 1; }
+.step-log { font-size: 11px; color: #888; }
+/* Terminal */
+.terminal { background: #1e1e1e; color: #d4d4d4; padding: 10px; border-radius: 8px; font-family: "SF Mono", "Menlo", monospace; font-size: 12px; max-height: 250px; overflow-y: auto; margin-top: 8px; display: none; }
+.terminal.active { display: block; }
+.log-line { padding: 1px 0; }
+.log-time { color: #6a9955; margin-right: 8px; }
+.log-ok { color: #4ec9b0; }
+.log-warn { color: #dcdcaa; }
+.log-err { color: #f48771; }
+.log-cmd { color: #569cd6; }
+/* Task Tab Bar */
+.task-tab-bar { max-width: 1400px; margin: 0 auto 20px; padding: 0 15px; display: none; }
+.task-tab-bar.active { display: block; }
+.task-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+.task-tab { padding: 8px 16px; background: #e8eaf6; border-radius: 8px 8px 0 0; cursor: pointer; font-size: 13px; display: flex; align-items: center; gap: 8px; transition: all .2s; border: 1px solid transparent; border-bottom: none; }
+.task-tab:hover { background: #d9ddf0; }
+.task-tab.active { background: #fff; border-color: #e0e0e0; font-weight: 600; }
+.task-tab .tab-close { margin-left: 4px; cursor: pointer; color: #999; font-size: 16px; line-height: 1; }
+.task-tab .tab-close:hover { color: #e53935; }
+.task-tab .tab-status { font-size: 14px; }
+.task-detail { background: #fff; border-radius: 0 10px 10px 10px; box-shadow: 0 2px 8px rgba(0,0,0,.1); padding: 16px; display: none; }
+.task-detail.active { display: block; }
+.task-detail-actions { display: flex; gap: 8px; margin-top: 12px; }
+/* Domain config rows */
+.domain-config-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; padding: 6px 8px; background: #fff; border-radius: 6px; flex-wrap: wrap; }
+.domain-tag { color: #fff; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 700; }
+.domain-dx-sel, .domain-num-input { padding: 4px 6px !important; font-size: 12px !important; width: 64px !important; }
+.domain-edit-select { padding: 4px 6px; border: 1px solid #ddd; border-radius: 6px; font-size: 12px; }
+.domain-grid-info { font-size: 12px; color: #555; }
+/* Expert panel */
 .expert-panel { background: #f8f9fa; border: 1px solid #e0e0e0; border-radius: 8px; padding: 16px; margin-bottom: 12px; }
-.expert-panel .section-title { font-size: 14px; font-weight: 600; color: #555; margin-bottom: 10px; border-bottom: 1px solid #e0e0e0; padding-bottom: 6px; }
-.param-incompat select, .param-incompat input { border-color: #e53935 !important; box-shadow: 0 0 0 2px rgba(229,57,53,0.2) !important; }
+.param-incompat select, .param-incompat input { border-color: #e53935 !important; box-shadow: 0 0 0 2px rgba(229,57,53,.2) !important; }
 .compat-warning { background: #fff3e0; border-left: 4px solid #ff9800; padding: 8px 12px; border-radius: 4px; margin-top: 8px; font-size: 13px; color: #e65100; display: none; }
 .compat-warning.show { display: block; }
-.domain-preview { background: #e8f5e9; border: 1px solid #c8e6c9; border-radius: 8px; padding: 12px; margin-top: 12px; font-size: 13px; }
-.domain-preview table { width: 100%; border-collapse: collapse; margin-top: 8px; }
-.domain-preview th { background: #c8e6c9; padding: 6px 8px; text-align: left; font-size: 12px; }
-.domain-preview td { padding: 4px 8px; border-bottom: 1px solid #e0e0e0; font-size: 12px; }
-.domain-preview .cfl-ok { color: #2e7d32; }
-.domain-preview .cfl-warn { color: #e65100; }
-/* 结果区域 */
-/* 响应式 */
+.domain-preview { background: #e8f5e9; border: 1px solid #c8e6c9; border-radius: 8px; padding: 12px; margin-top: 12px; }
+.cfl-ok { color: #2e7d32; }
+.cfl-warn { color: #e65100; }
+/* Modal */
+.modal-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,.5); display: none; align-items: center; justify-content: center; z-index: 9999; }
+.modal-overlay.active { display: flex; }
+.modal { background: #fff; border-radius: 12px; padding: 30px; max-width: 450px; width: 90%; }
+.modal h3 { margin-bottom: 12px; }
+.modal input { width: 100%; padding: 10px 14px; border: 2px solid #ddd; border-radius: 8px; font-size: 16px; margin-bottom: 12px; }
+.modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+@media (max-width: 1000px) { .layout { flex-direction: column; } .sidebar { width: auto; } }
 @media (max-width: 600px) { .form-row { flex-direction: column; } }
 </style>
 </head>
 <body>
 
 <div class="header">
-    <h1>🌤 WRF 气象数据可视化系统</h1>
-    <p>配置 WRF 模拟参数 &middot; 自动提交到超算 &middot; 生成百度地图可视化</p>
+    <div><h1>🌤 WRF 气象数据可视化系统</h1><p>配置参数 &middot; 超算模拟 &middot; 地图可视化</p></div>
 </div>
 
 <div class="layout">
     <div class="main">
-        <!-- 配置表单 -->
-        <div class="card">
-            <h2>模拟参数配置</h2>
-            <form id="configForm">
+        <!-- ====== 浏览模式：可视化结果 ====== -->
+        <div class="card" id="viewBrowse">
+            <div class="viz-controls">
+                <select id="vizDomainSelect" onchange="onVizDomainChange()" style="display:none;"></select>
+                <select id="vizVarSelect" onchange="onVizVarChange()"><option>加载中...</option></select>
+                <select id="vizTimeSelect" onchange="onVizTimeChange()" style="display:none;"></select>
+                <button id="vizAnimateBtn" onclick="toggleVizAnimate()" style="display:none;">▶ 播放</button>
+                <button onclick="toggleVizGrids()">切换显示</button>
+                <button onclick="showVizStats()">统计</button>
+                <button onclick="fitVizView()">定位</button>
+                <span class="viz-spacer"></span>
+                <span id="headerInfo" class="viz-info"></span>
+                <span id="vizTimeLabel" class="viz-info"></span>
+            </div>
+            <div id="vizStatsPanel" class="viz-stats"></div>
+            <div style="position:relative;">
+                <div id="vizMap"></div>
+                <div id="vizEmpty" class="hist-empty" style="display:none;padding:40px 0;">暂无可视化数据<br><small>请先提交任务或放置 wrfout 文件</small></div>
+                <div class="legend" id="vizLegend">
+                    <div class="legend-title" id="vizLegendTitle">-</div>
+                    <div class="color-bar" id="vizColorBar"></div>
+                    <div id="vizLegendValues" style="font-size:11px;color:#666;"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ====== 配置模式：参数面板 (默认隐藏) ====== -->
+        <div class="card" id="viewConfig" style="display:none;">
+            <h2>📝 新建模拟任务</h2>
+            <form id="configForm" onsubmit="return false;">
                 <div class="form-row">
-                    <div class="form-group">
-                        <label>模拟开始日期</label>
-                        <input type="date" id="startDate" value="2025-04-01">
-                    </div>
-                    <div class="form-group">
-                        <label>开始时间 (UTC)</label>
-                        <select id="startHour">
-                            <option value="00" selected>00:00</option>
-                            <option value="06">06:00</option>
-                            <option value="12">12:00</option>
-                            <option value="18">18:00</option>
-                        </select>
-                    </div>
+                    <div class="form-group"><label>开始日期</label><input type="date" id="startDate"></div>
+                    <div class="form-group"><label>开始时间 (UTC)</label><select id="startHour"><option value="00" selected>00:00</option><option value="06">06:00</option><option value="12">12:00</option><option value="18">18:00</option></select></div>
                 </div>
                 <div class="form-row">
-                    <div class="form-group">
-                        <label>模拟结束日期</label>
-                        <input type="date" id="endDate" value="2025-04-04">
-                    </div>
-                    <div class="form-group">
-                        <label>结束时间 (UTC)</label>
-                        <select id="endHour">
-                            <option value="00" selected>00:00</option>
-                            <option value="06">06:00</option>
-                            <option value="12">12:00</option>
-                            <option value="18">18:00</option>
-                        </select>
-                    </div>
+                    <div class="form-group"><label>结束日期</label><input type="date" id="endDate"></div>
+                    <div class="form-group"><label>结束时间 (UTC)</label><select id="endHour"><option value="00">00:00</option><option value="06" selected>06:00</option><option value="12">12:00</option><option value="18">18:00</option></select></div>
                 </div>
                 <div class="form-row">
-                    <div class="form-group">
-                        <label>区域中心纬度 (ref_lat)</label>
-                        <input type="number" id="refLat" step="0.001" value="32.048">
-                    </div>
-                    <div class="form-group">
-                        <label>区域中心经度 (ref_lon)</label>
-                        <input type="number" id="refLon" step="0.001" value="118.825">
-                    </div>
+                    <div class="form-group"><label>中心纬度 (WGS84)</label><input type="number" id="refLat" step="0.001" value="32.048"></div>
+                    <div class="form-group"><label>中心经度 (WGS84)</label><input type="number" id="refLon" step="0.001" value="118.825"></div>
                 </div>
                 <div style="margin-bottom:12px;">
-                    <label style="display:block;font-size:13px;font-weight:600;margin-bottom:4px;color:#555;">📍 点击地图选择区域中心</label>
-                    <div id="pickMap">地图加载中...</div>
-                    <div class="coord-hint">
-                        <span>WGS84 纬度: <b id="mapLat">32.048</b></span>
-                        <span>WGS84 经度: <b id="mapLng">118.825</b></span>
+                    <label style="display:block;font-size:13px;font-weight:600;margin-bottom:4px;color:#555;">📍 点击/拖拽选择区域（拖拽画矩形定义范围）</label>
+                    <div id="pickMap" class="pick-map">地图加载中...</div>
+                    <div class="coord-hint"><span>中心纬度: <b id="mapLat">32.048</b></span><span>中心经度: <b id="mapLng">118.825</b></span></div>
+                </div>
+                <!-- 域名配置 -->
+                <div style="background:#f8f9fa;border:1px solid #e0e0e0;border-radius:8px;padding:12px;margin-bottom:12px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                        <strong style="font-size:14px;">📐 嵌套区域</strong>
+                        <button type="button" class="btn btn-secondary" onclick="addNestedDomain()" id="addDomainBtn" style="font-size:12px;padding:4px 10px;">+ 添加嵌套层</button>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;color:#555;">
+                        <span>当前编辑层</span>
+                        <select id="activeDomainLevel" class="domain-edit-select" onchange="drawAllDomainRects()">
+                            <option value="1">D01</option>
+                        </select>
+                    </div>
+                    <div id="domainConfigs">
+                        <div class="domain-config-row" id="domainRow_1">
+                            <span class="domain-tag" style="background:#1a73e8;">D01</span>
+                            <label style="font-size:12px;">分辨率</label>
+                            <select class="domain-dx-sel" data-level="1" onchange="onPerDomainChange()">
+                                <option value="27000">27km</option><option value="15000">15km</option><option value="9000">9km</option>
+                            </select>
+                            <label style="font-size:12px;">e_we</label>
+                            <input type="number" class="domain-num-input domain-e-sel" id="ewe_1" value="100" min="10" max="500" onchange="onDomainInputChange()">
+                            <label style="font-size:12px;">e_sn</label>
+                            <input type="number" class="domain-num-input domain-e-sel" id="esn_1" value="80" min="10" max="500" onchange="onDomainInputChange()">
+                            <span class="domain-grid-info" id="d01Coverage" style="font-size:11px;color:#999;margin-left:auto;"></span>
+                        </div>
+                    </div>
+                    <div class="domain-preview" style="margin-top:6px;">
+                        <div id="cflInfo" style="font-size:12px;"></div>
                     </div>
                 </div>
-                <!-- 区域设置 -->
+                <!-- 数据源 -->
                 <div class="form-row">
-                    <div class="form-group">
-                        <label>嵌套层数</label>
-                        <select id="maxDom" onchange="onDomainChange()">
-                            <option value="1">1 层</option>
-                            <option value="2" selected>2 层</option>
-                            <option value="3">3 层</option>
-                            <option value="4">4 层</option>
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label>最内层分辨率</label>
-                        <select id="innermostDx" onchange="onDomainChange()">
-                            <option value="1000">1000m (1km)</option>
-                            <option value="2000">2000m (2km)</option>
-                            <option value="3000" selected>3000m (3km)</option>
-                            <option value="5000">5000m (5km)</option>
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label>嵌套比</label>
-                        <select id="gridRatio" onchange="onDomainChange()">
-                            <option value="3" selected>3</option>
-                            <option value="5">5</option>
-                        </select>
-                    </div>
+                    <div class="form-group"><label>数据源</label><select id="dataSource" onchange="onDataSourceChange()"><option value="era5">ERA5 (再分析)</option><option value="gfs">GFS (预报)</option></select></div>
                 </div>
-                <div class="domain-preview" id="domainPreview">
-                    <strong>📐 网格预览</strong>
-                    <table id="domainTable"></table>
-                    <div id="cflInfo" style="margin-top:6px;font-size:12px;"></div>
-                </div>
-                <!-- 数据源选择 -->
+                <!-- 物理方案 -->
                 <div class="form-row">
-                    <div class="form-group">
-                        <label>输入数据源</label>
-                        <select id="dataSource" onchange="onDataSourceChange()">
-                            <option value="era5">ERA5 (再分析，推荐历史模拟)</option>
-                            <option value="gfs">GFS (预报，推荐近实时模拟)</option>
-                        </select>
-                    </div>
+                    <div class="form-group"><label>物理方案</label><select id="physicsPreset" onchange="onPresetChange()"><option value="默认通用">默认通用</option><option value="热带对流">热带对流</option><option value="冬季降雪">冬季降雪</option><option value="城市热岛">城市热岛</option><option value="集合预报快速">集合预报快速</option></select></div>
+                    <div class="form-group" style="display:flex;align-items:flex-end;"><button type="button" class="btn btn-secondary" onclick="toggleExpertPanel()" id="expertToggle" style="width:auto;font-size:12px;padding:6px 12px;">展开专家面板 ▸</button></div>
                 </div>
-                <!-- 物理参数方案 -->
-                <div class="form-row">
-                    <div class="form-group">
-                        <label>物理参数方案</label>
-                        <select id="physicsPreset" onchange="onPresetChange()">
-                            <option value="默认通用">默认通用</option>
-                            <option value="热带对流">热带对流</option>
-                            <option value="冬季降雪">冬季降雪</option>
-                            <option value="城市热岛">城市热岛</option>
-                            <option value="集合预报快速">集合预报快速</option>
-                        </select>
-                    </div>
-                    <div class="form-group" style="display:flex;align-items:flex-end;">
-                        <button type="button" class="btn btn-secondary" onclick="toggleExpertPanel()" id="expertToggle" style="width:auto;">展开专家面板 ▸</button>
-                    </div>
-                </div>
-                <!-- 专家面板 -->
                 <div class="expert-panel" id="expertPanel" style="display:none;">
-                    <div class="section-title">物理参数详细设置</div>
                     <div class="form-row">
-                        <div class="form-group" id="fg_mp_physics"><label>微物理 (mp_physics)</label><select id="mp_physics" onchange="onExpertChange()"></select></div>
-                        <div class="form-group" id="fg_cu_physics"><label>积云对流 (cu_physics)</label><select id="cu_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_mp_physics"><label>微物理</label><select id="mp_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_cu_physics"><label>积云对流</label><select id="cu_physics" onchange="onExpertChange()"></select></div>
                     </div>
                     <div class="form-row">
-                        <div class="form-group" id="fg_ra_lw_physics"><label>长波辐射 (ra_lw_physics)</label><select id="ra_lw_physics" onchange="onExpertChange()"></select></div>
-                        <div class="form-group" id="fg_ra_sw_physics"><label>短波辐射 (ra_sw_physics)</label><select id="ra_sw_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_ra_lw_physics"><label>长波辐射</label><select id="ra_lw_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_ra_sw_physics"><label>短波辐射</label><select id="ra_sw_physics" onchange="onExpertChange()"></select></div>
                     </div>
                     <div class="form-row">
-                        <div class="form-group" id="fg_bl_pbl_physics"><label>边界层 (bl_pbl_physics)</label><select id="bl_pbl_physics" onchange="onExpertChange()"></select></div>
-                        <div class="form-group" id="fg_sf_sfclay_physics"><label>近地层 (sf_sfclay_physics) ⚡联动</label><select id="sf_sfclay_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_bl_pbl_physics"><label>边界层</label><select id="bl_pbl_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_sf_sfclay_physics"><label>近地层</label><select id="sf_sfclay_physics" onchange="onExpertChange()"></select></div>
                     </div>
                     <div class="form-row">
-                        <div class="form-group" id="fg_sf_surface_physics"><label>陆面过程 (sf_surface_physics)</label><select id="sf_surface_physics" onchange="onExpertChange()"></select></div>
-                        <div class="form-group" id="fg_sf_urban_physics"><label>城市冠层 (sf_urban_physics)</label><select id="sf_urban_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_sf_surface_physics"><label>陆面过程</label><select id="sf_surface_physics" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_sf_urban_physics"><label>城市冠层</label><select id="sf_urban_physics" onchange="onExpertChange()"></select></div>
                     </div>
                     <div class="form-row">
                         <div class="form-group" id="fg_num_soil_layers"><label>土壤层数</label><select id="num_soil_layers" onchange="onExpertChange()"></select></div>
-                        <div class="form-group" id="fg_num_land_cat"><label>土地类型数</label><select id="num_land_cat" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_num_land_cat"><label>土地类型</label><select id="num_land_cat" onchange="onExpertChange()"></select></div>
                     </div>
                     <div class="form-row">
-                        <div class="form-group" id="fg_radt"><label>辐射间隔 (radt, 分钟)</label><select id="radt" onchange="onExpertChange()"></select></div>
-                        <div class="form-group" id="fg_num_metgrid_levels"><label>垂直层数 (num_metgrid_levels)</label><select id="num_metgrid_levels" onchange="onExpertChange()"><option value="38">38 (ERA5)</option><option value="34">34 (GFS)</option></select></div>
+                        <div class="form-group" id="fg_radt"><label>辐射间隔(min)</label><select id="radt" onchange="onExpertChange()"></select></div>
+                        <div class="form-group" id="fg_num_metgrid_levels"><label>垂直层数</label><select id="num_metgrid_levels" onchange="onExpertChange()"><option value="38">38 (ERA5)</option><option value="34">34 (GFS)</option></select></div>
                     </div>
                     <div class="compat-warning" id="compatWarning"></div>
                 </div>
             </form>
             <div class="actions">
-                <button class="btn btn-primary" onclick="submitTask()">提交任务</button>
-                <span class="hint">默认参数使用本地已有数据，修改参数后将提交到超算</span>
+                <button class="btn btn-primary" onclick="submitTask()">🚀 提交任务</button>
+                <button class="btn btn-secondary" onclick="closeConfigPanel()">取消</button>
+                <span class="hint">提交后将在超算运行 WRF 模拟</span>
             </div>
-        </div>
-
-        <!-- 状态面板 -->
-        <div class="card status-panel" id="statusPanel">
-            <h2>任务进度</h2>
-            <div id="taskId" style="font-size:12px;color:#999;margin-bottom:8px;"></div>
-            <ul class="steps" id="steps">
-                <li id="step_check"><span class="step-icon">⏳</span><div><div class="step-label">检查参数</div></div></li>
-                <li id="step_local"><span class="step-icon">⏳</span><div><div class="step-label">本地处理</div></div></li>
-                <li id="step_password"><span class="step-icon">⏳</span><div><div class="step-label">等待超算认证</div></div></li>
-                <li id="step_transfer"><span class="step-icon">⏳</span><div><div class="step-label">传输脚本到超算</div></div></li>
-                <li id="step_hpc_run"><span class="step-icon">⏳</span><div><div class="step-label">WRF 模拟运行中</div><div class="step-log" id="hpcLog"></div></div></li>
-                <li id="step_download"><span class="step-icon">⏳</span><div><div class="step-label">下载结果数据</div></div></li>
-                <li id="step_viz"><span class="step-icon">⏳</span><div><div class="step-label">生成可视化</div></div></li>
-            </ul>
-            <!-- 实时日志终端 -->
-            <div class="terminal" id="taskTerminal">
-                <div id="terminalContent"></div>
-            </div>
-            <div id="submitError" style="color:#c62828;background:#ffebee;padding:10px 14px;border-radius:6px;margin-top:12px;font-size:14px;display:none;"></div>
         </div>
     </div>
 
     <div class="sidebar">
         <div class="card">
-            <h2>历史任务</h2>
+            <h2>📋 历史任务</h2>
             <div id="historyList"><div class="hist-empty">加载中...</div></div>
+            <button class="new-task-btn" onclick="openConfigPage()">+ 新建任务</button>
+        </div>
+        <div class="card">
+            <h2>⏱ 正在进行</h2>
+            <div id="runningTaskList"><div class="hist-empty">加载中...</div></div>
+        </div>
+    </div>
+</div>
+
+<!-- ====== 底部任务 Tab 栏 ====== -->
+<div class="task-tab-bar" id="taskBar">
+    <div class="task-tabs" id="taskTabs"></div>
+    <div class="task-detail" id="taskDetail">
+        <div id="taskDetailSteps"></div>
+        <div class="terminal" id="taskTerminal"><div id="terminalContent" style="white-space:pre-wrap;word-break:break-all;"></div></div>
+        <div class="task-detail-actions">
+            <button class="btn btn-danger btn-sm" onclick="cancelActiveTask()" id="cancelTaskBtn" style="display:none;font-size:13px;padding:6px 16px;">⏹ 结束任务</button>
+            <button class="btn btn-primary btn-sm" onclick="viewTaskResult()" id="viewResultBtn" style="display:none;font-size:13px;padding:6px 16px;">📊 查看结果</button>
         </div>
     </div>
 </div>
@@ -450,730 +472,1171 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 <div class="modal-overlay" id="passwordModal">
     <div class="modal">
         <h3>🔐 超算认证</h3>
-        <p>请输入超算 <strong>chaosuan (202.195.239.23)</strong> 的登录密码：</p>
-        <input type="password" id="hpcPassword" placeholder="输入超算密码" onkeydown="if(event.key==='Enter') confirmPassword()">
+        <p style="margin-bottom:8px;">请输入超算 <strong>chaosuan</strong> 登录密码：</p>
+        <input type="password" id="hpcPassword" placeholder="输入超算密码" onkeydown="if(event.key==='Enter')confirmPassword()">
         <div class="modal-actions">
             <button class="btn btn-secondary" onclick="cancelPassword()">取消</button>
             <button class="btn btn-primary" onclick="confirmPassword()">确认</button>
         </div>
     </div>
 </div>
+<div class="modal-overlay" id="taskEndModal">
+    <div class="modal">
+        <h3 id="taskEndTitle">任务结束</h3>
+        <p id="taskEndMessage" style="margin-bottom:12px;color:#555;"></p>
+        <div class="modal-actions">
+            <button class="btn btn-primary" id="taskEndResultBtn" onclick="viewTaskResult()" style="display:none;">查看结果</button>
+            <button class="btn btn-secondary" onclick="window.location.href='/'">返回首页</button>
+        </div>
+    </div>
+</div>
 
-<script src="https://api.map.baidu.com/api?v=3.0&ak={{ api_key }}"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
+// ==================== 全局状态 ====================
 let currentTaskId = null;
 let hpcPasswordCallback = null;
-let pickMap = null;
-let pickMarker = null;
-let extentOverlay = null;
-let bmapReady = false;
-
-// 物理参数预设 (前端同步后端 PHYSICS_PRESETS)
+let pickMap = null, pickMarker = null;
+let drawingRect = null, drawStart = null;
+const DOMAIN_COLORS = ['#1a73e8','#e53935','#2e7d32','#ff9800'];
+const DOMAIN_OVERLAYS = [];
+let domainConfigs = [{dx:27000, dy:27000, e_we:100, e_sn:80, i_parent_start:1, j_parent_start:1, grid_ratio:1, centerLat:null, centerLng:null}];
+let vizMap = null, vizGridData = null, vizVarData = null, vizMeta = null;
+let vizOverlays = [], vizBoundaryOverlays = [], vizCurrentVar = '', vizCurrentTime = 0, vizCurrentDomain = '', vizAnimTimer = null;
+let activeTasks = {};  // {taskId: {status, logs, viz_url, es, ...}}
+let selectedTaskId = null;
+// 物理预设（前端同步后端）
 const PHYSICS_PRESETS_JS = {
-    "默认通用": {mp_physics:8,cu_physics:0,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:1,sf_sfclay_physics:1,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:5},
-    "热带对流": {mp_physics:6,cu_physics:5,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:1,sf_sfclay_physics:1,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:5},
-    "冬季降雪": {mp_physics:16,cu_physics:0,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:2,sf_sfclay_physics:2,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:5},
-    "城市热岛": {mp_physics:8,cu_physics:0,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:7,sf_sfclay_physics:7,sf_surface_physics:4,sf_urban_physics:1,num_soil_layers:4,num_land_cat:21,radt:5},
-    "集合预报快速": {mp_physics:3,cu_physics:1,ra_lw_physics:1,ra_sw_physics:1,bl_pbl_physics:1,sf_sfclay_physics:1,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:10},
+    "默认通用":{mp_physics:8,cu_physics:0,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:1,sf_sfclay_physics:1,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:5},
+    "热带对流":{mp_physics:6,cu_physics:5,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:1,sf_sfclay_physics:1,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:5},
+    "冬季降雪":{mp_physics:16,cu_physics:0,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:2,sf_sfclay_physics:2,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:5},
+    "城市热岛":{mp_physics:8,cu_physics:0,ra_lw_physics:4,ra_sw_physics:4,bl_pbl_physics:7,sf_sfclay_physics:7,sf_surface_physics:4,sf_urban_physics:1,num_soil_layers:4,num_land_cat:21,radt:5},
+    "集合预报快速":{mp_physics:3,cu_physics:1,ra_lw_physics:1,ra_sw_physics:1,bl_pbl_physics:1,sf_sfclay_physics:1,sf_surface_physics:2,sf_urban_physics:0,num_soil_layers:4,num_land_cat:21,radt:10},
 };
-
-// 物理参数选项标签
 const PHYSICS_OPTIONS_JS = {
-    mp_physics: {3:'WSM3',6:'WSM6',8:'Thompson(推荐)',10:'Morrison',16:'WDM6',28:'Thompson aerosol'},
-    cu_physics: {0:'关闭',1:'Kain-Fritsch',2:'BMJ',5:'Grell-3D',6:'Tiedtke'},
-    ra_lw_physics: {1:'RRTM',4:'RRTMG(推荐)',24:'New Goddard'},
-    ra_sw_physics: {1:'Dudhia',4:'RRTMG(推荐)',24:'New Goddard'},
-    bl_pbl_physics: {1:'YSU',2:'MYJ',5:'MYNN2',6:'MYNN3',7:'ACM2'},
-    sf_sfclay_physics: {1:'revMM5',2:'Eta',5:'MYNN',7:'Pleim-Xiu'},
-    sf_surface_physics: {2:'Noah',3:'RUC',4:'Noah-MP'},
-    sf_urban_physics: {0:'关闭',1:'UCM',2:'BEP',3:'BEM'},
-    num_soil_layers: {4:'4',6:'6',9:'9'},
-    num_land_cat: {21:'21 MODIS',20:'20 MODIS旧',24:'24 USGS'},
-    radt: {5:'5',10:'10',15:'15',30:'30'},
+    mp_physics:{3:'WSM3',6:'WSM6',8:'Thompson(推荐)',10:'Morrison',16:'WDM6',28:'Thompson aerosol'},
+    cu_physics:{0:'关闭',1:'Kain-Fritsch',2:'BMJ',5:'Grell-3D',6:'Tiedtke'},
+    ra_lw_physics:{1:'RRTM',4:'RRTMG(推荐)',24:'New Goddard'},
+    ra_sw_physics:{1:'Dudhia',4:'RRTMG(推荐)',24:'New Goddard'},
+    bl_pbl_physics:{1:'YSU',2:'MYJ',5:'MYNN2',6:'MYNN3',7:'ACM2'},
+    sf_sfclay_physics:{1:'revMM5',2:'Eta',5:'MYNN',7:'Pleim-Xiu'},
+    sf_surface_physics:{2:'Noah',3:'RUC',4:'Noah-MP'},
+    sf_urban_physics:{0:'关闭',1:'UCM',2:'BEP',3:'BEM'},
+    num_soil_layers:{4:'4',6:'6',9:'9'}, num_land_cat:{21:'21 MODIS',20:'20 MODIS旧',24:'24 USGS'},
+    radt:{5:'5',10:'10',15:'15',30:'30'},
 };
-
-// 兼容性校验规则
 const COMPAT_RULES_JS = [
-    ['bl_pbl_physics',1,'sf_sfclay_physics',[1]],
-    ['bl_pbl_physics',2,'sf_sfclay_physics',[2]],
-    ['bl_pbl_physics',5,'sf_sfclay_physics',[5]],
-    ['bl_pbl_physics',6,'sf_sfclay_physics',[5]],
-    ['bl_pbl_physics',7,'sf_sfclay_physics',[7]],
-    ['sf_surface_physics',4,'num_land_cat',[21]],
+    ['bl_pbl_physics',1,'sf_sfclay_physics',[1]],['bl_pbl_physics',2,'sf_sfclay_physics',[2]],
+    ['bl_pbl_physics',5,'sf_sfclay_physics',[5]],['bl_pbl_physics',6,'sf_sfclay_physics',[5]],
+    ['bl_pbl_physics',7,'sf_sfclay_physics',[7]],['sf_surface_physics',4,'num_land_cat',[21]],
     ['sf_urban_physics',1,'sf_surface_physics',[2,4]],
 ];
-
-// 专家面板展开状态
-let expertExpanded = false;
-
-// 初始化专家面板下拉选项
-function initExpertPanel() {
-    const physKeys = ['mp_physics','cu_physics','ra_lw_physics','ra_sw_physics','bl_pbl_physics','sf_sfclay_physics','sf_surface_physics','sf_urban_physics','num_soil_layers','num_land_cat','radt'];
-    physKeys.forEach(key => {
-        const sel = document.getElementById(key);
-        if (!sel || !PHYSICS_OPTIONS_JS[key]) return;
-        sel.innerHTML = Object.entries(PHYSICS_OPTIONS_JS[key]).map(([v,label]) => `<option value="${v}">${v} - ${label}</option>`).join('');
-    });
-    // 加载默认预设
-    onPresetChange();
-}
-
-// 选择预设
-function onPresetChange() {
-    const preset = document.getElementById('physicsPreset').value;
-    const vals = PHYSICS_PRESETS_JS[preset];
-    if (!vals) return;
-    Object.entries(vals).forEach(([k,v]) => {
-        const sel = document.getElementById(k);
-        if (sel) sel.value = v;
-    });
-    validateCompat();
-}
-
-// 切换专家面板
-function toggleExpertPanel() {
-    expertExpanded = !expertExpanded;
-    const panel = document.getElementById('expertPanel');
-    const btn = document.getElementById('expertToggle');
-    if (expertExpanded) {
-        panel.style.display = 'block';
-        btn.textContent = '收起专家面板 ▾';
-    } else {
-        panel.style.display = 'none';
-        btn.textContent = '展开专家面板 ▸';
-    }
-}
-
-// 专家参数变更
-function onExpertChange() {
-    document.getElementById('physicsPreset').value = '';
-    validateCompat();
-}
-
-// 校验兼容性
-function validateCompat() {
-    const warning = document.getElementById('compatWarning');
-    const warnings = [];
-    // 清除所有高亮
-    document.querySelectorAll('.param-incompat').forEach(el => el.classList.remove('param-incompat'));
-    COMPAT_RULES_JS.forEach(([condField, condVal, restrictField, allowed]) => {
-        const condEl = document.getElementById(condField);
-        const restrictEl = document.getElementById(restrictField);
-        if (!condEl || !restrictEl) return;
-        if (parseInt(condEl.value) === condVal && !allowed.includes(parseInt(restrictEl.value))) {
-            const fg = document.getElementById('fg_' + restrictField);
-            if (fg) fg.classList.add('param-incompat');
-            const rLabel = PHYSICS_OPTIONS_JS[restrictField] ? PHYSICS_OPTIONS_JS[restrictField][allowed[0]] || allowed[0] : allowed[0];
-            warnings.push(`${condField}=${condVal} 必须配合 ${restrictField}=${allowed.join('/')}`);
-        }
-    });
-    if (warnings.length > 0) {
-        warning.textContent = '⚠️ 兼容性警告: ' + warnings.join('; ');
-        warning.classList.add('show');
-    } else {
-        warning.classList.remove('show');
-    }
-}
-
-// 数据源变更联动
-function onDataSourceChange() {
-    const ds = document.getElementById('dataSource').value;
-    if (ds === 'gfs') {
-        document.getElementById('num_metgrid_levels').value = '34';
-    } else {
-        document.getElementById('num_metgrid_levels').value = '38';
-    }
-}
-
-// CD-based 域名计算 (前端 JS 实现，与 domain_utils.py 同步)
-function computeAllDomains() {
-    const maxDom = parseInt(document.getElementById('maxDom').value);
-    const innermostDx = parseInt(document.getElementById('innermostDx').value);
-    const gridRatio = parseInt(document.getElementById('gridRatio').value);
-    const padding = 10;
-    const innermost = maxDom - 1;
-    const domains = new Array(maxDom).fill(null);
-    // 最内层默认网格数
-    domains[innermost] = {dx: innermostDx, e_we: 51, e_sn: 41};
-    // 从内向外推算
-    for (let k = innermost - 1; k >= 0; k--) {
-        const child = domains[k + 1];
-        const parentDx = child.dx * gridRatio;
-        const childHalfEW = (child.e_we - 1) * child.dx / 2;
-        const childHalfNS = (child.e_sn - 1) * child.dx / 2;
-        const parentHalfEW = childHalfEW + padding * parentDx;
-        const parentHalfNS = childHalfNS + padding * parentDx;
-        domains[k] = {
-            dx: parentDx,
-            e_we: Math.floor(2 * parentHalfEW / parentDx) + 1,
-            e_sn: Math.floor(2 * parentHalfNS / parentDx) + 1,
-        };
-    }
-    // 填充显示信息
-    domains.forEach((d, i) => {
-        d.level = i + 1;
-        d.approxEW = ((d.e_we - 1) * d.dx / 1000).toFixed(1);
-        d.approxNS = ((d.e_sn - 1) * d.dx / 1000).toFixed(1);
-        if (i > 0) {
-            d.iParentStart = padding + 1;
-            d.jParentStart = padding + 1;
-        } else {
-            d.iParentStart = 1;
-            d.jParentStart = 1;
-        }
-    });
-    return domains;
-}
-
-// 域名变更时更新预览
-function onDomainChange() {
-    const domains = computeAllDomains();
-    const table = document.getElementById('domainTable');
-    let html = '<tr><th>层级</th><th>dx (m)</th><th>e_we×e_sn</th><th>约覆盖范围</th></tr>';
-    domains.forEach(d => {
-        html += `<tr><td>D0${d.level}</td><td>${d.dx}</td><td>${d.e_we}×${d.e_sn}</td><td>≈${d.approxEW}×${d.approxNS} km</td></tr>`;
-    });
-    table.innerHTML = html;
-
-    // CFL 信息
-    const outerDx = domains[0].dx;
-    const timeStep = 5 * (outerDx / 1000);
-    const cflInfo = document.getElementById('cflInfo');
-    if (timeStep <= 6 * (outerDx / 1000)) {
-        cflInfo.innerHTML = `<span class="cfl-ok">✓ CFL: time_step=${timeStep}s ≤ 6×${outerDx/1000}km=${6*outerDx/1000}s</span>`;
-    } else {
-        cflInfo.innerHTML = `<span class="cfl-warn">⚠ CFL: time_step=${timeStep}s > 6×${outerDx/1000}km=${6*outerDx/1000}s</span>`;
-    }
-
-    // 更新地图矩形 (需要地图已加载)
-    if (pickMap) {
-        updateDomainRect();
-    }
-}
-
-// 根据域名参数更新地图上的矩形
-function updateDomainRect() {
-    if (!pickMap) return;
-    const domains = computeAllDomains();
-    const innerDom = domains[domains.length - 1];
-    const lat = parseFloat(document.getElementById('refLat').value) || 32.048;
-    const lng = parseFloat(document.getElementById('refLon').value) || 118.825;
-    const cosLat = Math.cos(lat * Math.PI / 180);
-    const METERS_PER_DEG = 111320;
-    const halfEW = (innerDom.e_we - 1) * innerDom.dx / 2;
-    const halfNS = (innerDom.e_sn - 1) * innerDom.dx / 2;
-    const dLng = halfEW / (METERS_PER_DEG * cosLat);
-    const dLat = halfNS / METERS_PER_DEG;
-    // 计算四个角
-    const corners = [
-        [lng - dLng, lat - dLat],
-        [lng + dLng, lat - dLat],
-        [lng + dLng, lat + dLat],
-        [lng - dLng, lat + dLat],
-    ];
-    // 转换到 BD09
-    const bdCorners = corners.map(([lo, la]) => {
-        const bd = wgs84ToBd09(lo, la);
-        return new BMap.Point(bd.lng, bd.lat);
-    });
-    // 重绘
-    if (extentOverlay) pickMap.removeOverlay(extentOverlay);
-    extentOverlay = new BMap.Polygon(bdCorners, {
-        strokeColor: '#e53935', strokeWeight: 2, strokeOpacity: 0.8,
-        strokeStyle: 'dashed', fillColor: '#e53935', fillOpacity: 0.08,
-    });
-    pickMap.addOverlay(extentOverlay);
-}
-
-// 初始化域名预览
-function initDomainPreview() {
-    onDomainChange();
-}
-
-// 等待百度地图 JS 就绪
-function whenBMapReady() {
-    return new Promise(resolve => {
-        if (typeof BMap !== 'undefined') { resolve(); return; }
-        const t = setInterval(() => { if (typeof BMap !== 'undefined') { clearInterval(t); resolve(); } }, 50);
-    });
-}
-
-// 火星坐标系 (GCJ02) 偏移算法
-function marsDelta(lat, lng) {
-    const a = 6378245.0, ee = 0.00669342162296594323;
-    function tLat(x, y) {
-        let r = -100 + 2*x + 3*y + 0.2*y*y + 0.1*x*y + 0.2*Math.sqrt(Math.abs(x));
-        r += (20*Math.sin(6*x*Math.PI) + 20*Math.sin(2*x*Math.PI)) * 2/3;
-        r += (20*Math.sin(y*Math.PI) + 40*Math.sin(y/3*Math.PI)) * 2/3;
-        r += (160*Math.sin(y/12*Math.PI) + 320*Math.sin(y*Math.PI/30)) * 2/3;
-        return r;
-    }
-    function tLng(x, y) {
-        let r = 300 + x + 2*y + 0.1*x*x + 0.1*x*y + 0.1*Math.sqrt(Math.abs(x));
-        r += (20*Math.sin(6*x*Math.PI) + 20*Math.sin(2*x*Math.PI)) * 2/3;
-        r += (20*Math.sin(x*Math.PI) + 40*Math.sin(x/3*Math.PI)) * 2/3;
-        r += (150*Math.sin(x/12*Math.PI) + 300*Math.sin(x/30*Math.PI)) * 2/3;
-        return r;
-    }
-    const dLat = tLat(lng - 105, lat - 35), dLng = tLng(lng - 105, lat - 35);
-    const rad = lat / 180 * Math.PI, magic = 1 - ee * Math.sin(rad) * Math.sin(rad);
-    const sqrtM = Math.sqrt(magic);
-    return { lat: dLat * 180 / ((a*(1-ee)) / (magic*sqrtM) * Math.PI),
-             lng: dLng * 180 / (a / sqrtM * Math.cos(rad) * Math.PI) };
-}
-
-function wgs84ToGcj02(lng, lat) {
-    const d = marsDelta(lat, lng);
-    return [lng + d.lng, lat + d.lat];
-}
-
-function gcj02ToWgs84(lng, lat) {
-    const d = marsDelta(lat, lng);
-    return [lng - d.lng, lat - d.lat];
-}
-
-// BD09 -> WGS84 (百度地图点击坐标 -> WRF 模型坐标)
-function bd09ToWgs84(lng, lat) {
-    const x_pi = Math.PI * 3000 / 180;
-    const x = lng - 0.0065, y = lat - 0.006;
-    const z = Math.sqrt(x*x + y*y) - 0.00002 * Math.sin(y * x_pi);
-    const theta = Math.atan2(y, x) - 0.000003 * Math.cos(x * x_pi);
-    return gcj02ToWgs84(z * Math.cos(theta), z * Math.sin(theta));
-}
-
-// WGS84 -> BD09 (用于初始坐标在百度地图上定位)
-function wgs84ToBd09(lng, lat) {
-    const [gcjLng, gcjLat] = wgs84ToGcj02(lng, lat);
-    const x_pi = Math.PI * 3000 / 180;
-    const z = Math.sqrt(gcjLng*gcjLng + gcjLat*gcjLat) + 0.00002 * Math.sin(gcjLat * x_pi);
-    const theta = Math.atan2(gcjLat, gcjLng) + 0.000003 * Math.cos(gcjLng * x_pi);
-    return [z * Math.cos(theta) + 0.0065, z * Math.sin(theta) + 0.006];
-}
-
-// WRF 域尺寸 — 动态计算，使用 updateDomainRect() 替代硬编码
 const METERS_PER_DEG = 111320;
+let expertExpanded = false;
+let expertInitialized = false;
 
-// 画 / 更新 WRF 模拟区域范围矩形
-function drawDomainExtent(wgsLng, wgsLat) {
-    updateDomainRect();
+// ==================== 视图切换 ====================
+function showView(view) {
+    document.getElementById('viewBrowse').style.display = view==='browse'?'block':'none';
+    document.getElementById('viewConfig').style.display = view==='config'?'block':'none';
+    if (view==='config') setTimeout(()=>{ if(pickMap) pickMap.invalidateSize(); }, 100);
+}
+function openConfigPage() { window.open('/config', '_blank'); }
+function openConfigPanel() {
+    showView('config');
+    if (!expertInitialized) {
+        initExpertPanel();
+        expertInitialized = true;
+    }
+    if(!pickMap) initPickMap(); else { setTimeout(()=>pickMap.invalidateSize(),100); onPerDomainChange(); }
+}
+function closeConfigPanel() {
+    if (window.location.pathname === '/config') { window.location.href = '/'; return; }
+    showView('browse');
+}
+function initDefaultDates() {
+    const pad = n => String(n).padStart(2, '0');
+    const now = new Date();
+    const today = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
+    const startDate = document.getElementById('startDate');
+    const endDate = document.getElementById('endDate');
+    const startHour = document.getElementById('startHour');
+    const endHour = document.getElementById('endHour');
+    if (startDate && !startDate.value) startDate.value = today;
+    if (endDate && !endDate.value) endDate.value = today;
+    if (startHour) startHour.value = '00';
+    if (endHour) endHour.value = '06';
 }
 
-async function initPickMap() {
-    await whenBMapReady();
-    pickMap = new BMap.Map('pickMap', { enableMapClick: true });
-
-    // 初始坐标 (WGS84 -> BD09 用于地图显示)
-    const wgsLat = parseFloat(document.getElementById('refLat').value) || 32.048;
-    const wgsLng = parseFloat(document.getElementById('refLon').value) || 118.825;
-    const [bdLng, bdLat] = wgs84ToBd09(wgsLng, wgsLat);
-
-    pickMap.centerAndZoom(new BMap.Point(bdLng, bdLat), 11);
-    pickMap.enableScrollWheelZoom(true);
-    pickMap.addControl(new BMap.NavigationControl());
-
-    pickMarker = new BMap.Marker(new BMap.Point(bdLng, bdLat), { enableDragging: true });
-    pickMap.addOverlay(pickMarker);
-
-    // 绘制矩形后立即自适应缩放，确保完整区域可见
-    drawDomainExtent(wgsLng, wgsLat);
-    fitRectToViewport(wgsLng, wgsLat);
-
-    function fitRectToViewport(lng, lat) {
-        const domains = computeAllDomains();
-        const innerDom = domains[domains.length - 1];
-        const cosLat = Math.cos(lat * Math.PI / 180);
-        const halfEW = (innerDom.e_we - 1) * innerDom.dx / 2;
-        const halfNS = (innerDom.e_sn - 1) * innerDom.dx / 2;
-        const dLng = halfEW / (METERS_PER_DEG * cosLat);
-        const dLat = halfNS / METERS_PER_DEG;
-        // 矩形向外扩展 20% 作为边距
-        const margin = 1.2;
-        const corners = [
-            new BMap.Point(wgs84ToBd09(lng - dLng * margin, lat + dLat * margin)[0],
-                           wgs84ToBd09(lng - dLng * margin, lat + dLat * margin)[1]),
-            new BMap.Point(wgs84ToBd09(lng + dLng * margin, lat - dLat * margin)[0],
-                           wgs84ToBd09(lng + dLng * margin, lat - dLat * margin)[1]),
-        ];
-        pickMap.setViewport(corners);
+async function fetchJsonOrError(response) {
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || `请求失败 (${response.status})`);
+        return data;
     }
-
-    function updateAll(newLng, newLat) {
-        document.getElementById('refLat').value = newLat.toFixed(3);
-        document.getElementById('refLon').value = newLng.toFixed(3);
-        document.getElementById('mapLat').textContent = newLat.toFixed(3);
-        document.getElementById('mapLng').textContent = newLng.toFixed(3);
-        pickMarker.setPosition(new BMap.Point(wgs84ToBd09(newLng, newLat)[0], wgs84ToBd09(newLng, newLat)[1]));
-        drawDomainExtent(newLng, newLat);
-        fitRectToViewport(newLng, newLat);
-    }
-
-    // 点击地图选点
-    pickMap.addEventListener('click', function(e) {
-        const [wgsLng, wgsLat] = bd09ToWgs84(e.point.lng, e.point.lat);
-        updateAll(wgsLng, wgsLat);
-    });
-
-    // 拖拽标记也更新
-    pickMarker.addEventListener('dragend', function(e) {
-        const [wgsLng, wgsLat] = bd09ToWgs84(e.point.lng, e.point.lat);
-        updateAll(wgsLng, wgsLat);
-    });
-
-    // 手动输入变化时联动
-    function onCoordInputChange() {
-        const lat = parseFloat(document.getElementById('refLat').value);
-        const lng = parseFloat(document.getElementById('refLon').value);
-        if (isNaN(lat) || isNaN(lng)) return;
-        const [bdLng, bdLat] = wgs84ToBd09(lng, lat);
-        pickMarker.setPosition(new BMap.Point(bdLng, bdLat));
-        pickMap.panTo(new BMap.Point(bdLng, bdLat));
-        document.getElementById('mapLat').textContent = lat.toFixed(3);
-        document.getElementById('mapLng').textContent = lng.toFixed(3);
-        drawDomainExtent(lng, lat);
-        // 延迟一下让矩形先渲染再调整视口
-        setTimeout(() => fitRectToViewport(lng, lat), 100);
-    }
-    document.getElementById('refLat').addEventListener('change', onCoordInputChange);
-    document.getElementById('refLon').addEventListener('change', onCoordInputChange);
-    document.getElementById('mapLat').textContent = wgsLat.toFixed(3);
-    document.getElementById('mapLng').textContent = wgsLng.toFixed(3);
+    const text = await response.text();
+    const preview = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+    throw new Error(preview ? `服务器返回非 JSON 响应 (${response.status}): ${preview}` : `服务器返回非 JSON 响应 (${response.status})`);
 }
 
-initPickMap();
-initExpertPanel();
-initDomainPreview();
-
-function validateForm() {
-    const lat = parseFloat(document.getElementById('refLat').value);
-    const lon = parseFloat(document.getElementById('refLon').value);
-    const startDate = document.getElementById('startDate').value;
-    const endDate = document.getElementById('endDate').value;
-    const startH = parseInt(document.getElementById('startHour').value);
-    const endH = parseInt(document.getElementById('endHour').value);
-
-    if (isNaN(lat) || lat < -90 || lat > 90) {
-        alert('纬度无效，请输入 -90 ~ 90 之间的数值'); return false;
+// ==================== 浏览模式：可视化 ====================
+function showVizEmpty(message) {
+    const empty = document.getElementById('vizEmpty');
+    const mapEl = document.getElementById('vizMap');
+    const legend = document.getElementById('vizLegend');
+    if (empty) {
+        empty.innerHTML = message || '暂无可视化数据<br><small>请先提交任务或放置 wrfout 文件</small>';
+        empty.style.display = 'block';
     }
-    if (isNaN(lon) || lon < -180 || lon > 180) {
-        alert('经度无效，请输入 -180 ~ 180 之间的数值'); return false;
-    }
-    if (!startDate || !endDate) {
-        alert('请选择开始和结束日期'); return false;
-    }
-    const sh = isNaN(startH) ? 0 : startH;
-    const eh = isNaN(endH) ? 0 : endH;
-    const start = new Date(startDate + 'T' + String(sh).padStart(2,'0') + ':00:00');
-    const end = new Date(endDate + 'T' + String(eh).padStart(2,'0') + ':00:00');
-    if (isNaN(start.getTime()) || isNaN(end.getTime())) {
-        alert('日期格式无效，请重新选择'); return false;
-    }
-    if (end <= start) {
-        alert('结束时间必须晚于开始时间\n开始: ' + startDate + ' ' + String(sh).padStart(2,'0') + ':00\n结束: ' + endDate + ' ' + String(eh).padStart(2,'0') + ':00'); return false;
-    }
-    // 限制不超过 30 天
-    const diffDays = (end - start) / (1000 * 60 * 60 * 24);
-    if (diffDays > 30) {
-        alert('模拟时间跨度不能超过 30 天（当前 ' + diffDays.toFixed(1) + ' 天）'); return false;
-    }
-    return true;
+    if (mapEl) mapEl.style.display = 'none';
+    if (legend) legend.style.display = 'none';
+    document.getElementById('headerInfo').textContent = '';
+    document.getElementById('vizTimeLabel').textContent = '';
+    const stats = document.getElementById('vizStatsPanel');
+    if (stats) { stats.classList.remove('active'); stats.innerHTML = ''; }
 }
-
-function submitTask() {
-    if (!validateForm()) return;
-    // 清除上一次的 session 状态
-    sessionStorage.removeItem('activeTaskId');
-    const params = {
-        start_year: parseInt(document.getElementById('startDate').value.split('-')[0]),
-        start_month: parseInt(document.getElementById('startDate').value.split('-')[1]),
-        start_day: parseInt(document.getElementById('startDate').value.split('-')[2]),
-        start_hour: parseInt(document.getElementById('startHour').value),
-        end_year: parseInt(document.getElementById('endDate').value.split('-')[0]),
-        end_month: parseInt(document.getElementById('endDate').value.split('-')[1]),
-        end_day: parseInt(document.getElementById('endDate').value.split('-')[2]),
-        end_hour: parseInt(document.getElementById('endHour').value),
-        ref_lat: parseFloat(document.getElementById('refLat').value),
-        ref_lon: parseFloat(document.getElementById('refLon').value),
-    };
-
-    // 追加数据源参数
-    params.data_source = document.getElementById('dataSource').value;
-
-    // 追加物理参数
-    const physPreset = document.getElementById('physicsPreset').value;
-    if (physPreset && PHYSICS_PRESETS_JS[physPreset]) {
-        params.physics_preset = physPreset;
+function showVizMap() {
+    const empty = document.getElementById('vizEmpty');
+    const mapEl = document.getElementById('vizMap');
+    const legend = document.getElementById('vizLegend');
+    if (empty) empty.style.display = 'none';
+    if (mapEl) mapEl.style.display = 'block';
+    if (legend) legend.style.display = 'block';
+}
+async function loadVizById(vizId) {
+    if (!vizId) throw new Error('缺少可视化结果 ID');
+    window.currentVizId = vizId;
+    const meta = await fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/meta').then(fetchJsonOrError);
+    vizMeta=meta;
+    vizCurrentDomain = meta.default_domain || (meta.available_domains||[]).slice(-1)[0] || '';
+    const qs = vizCurrentDomain ? '?domain='+encodeURIComponent(vizCurrentDomain) : '';
+    const [polygons, variables] = await Promise.all([
+        fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/polygons'+qs).then(fetchJsonOrError),
+        fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/variables'+qs).then(fetchJsonOrError),
+    ]);
+    vizGridData=polygons; vizVarData=variables; vizMeta=meta;
+    vizCurrentVar=meta.default_var||Object.keys(variables)[0]; vizCurrentTime=0;
+    showVizMap();
+    document.getElementById('headerInfo').textContent=`${meta.file_name||vizId} | ${(vizCurrentDomain||'单层').toUpperCase()} | ${polygons.length} 网格 | ${meta.num_times||0} 时间步`;
+    const stats = document.getElementById('vizStatsPanel');
+    if (stats) { stats.classList.remove('active'); stats.innerHTML = ''; }
+    initVizMap();
+}
+async function reloadVizDomain() {
+    if (!vizMeta || !vizMeta.file_name && !window.currentVizId) return;
+    const vizId = window.currentVizId;
+    const domain = document.getElementById('vizDomainSelect').value;
+    if (domain === 'all') {
+        vizCurrentDomain = vizMeta.default_domain || (vizMeta.available_domains||[]).slice(-1)[0] || '';
+    } else {
+        vizCurrentDomain = domain;
     }
-    // 无论是否展开专家面板，都发送所有物理参数
-    const physKeys = ['mp_physics','cu_physics','ra_lw_physics','ra_sw_physics','bl_pbl_physics','sf_sfclay_physics','sf_surface_physics','sf_urban_physics','num_soil_layers','num_land_cat','radt','num_metgrid_levels'];
-    physKeys.forEach(k => {
-        const el = document.getElementById(k);
-        if (el) params[k] = parseInt(el.value);
-    });
-
-    // 追加域名参数
-    const domains = computeAllDomains();
-    params.max_dom = domains.length;
-    params.grid_ratio = parseInt(document.getElementById('gridRatio').value);
-    domains.forEach((d, i) => {
-        const lvl = i + 1;
-        params['dx_d0' + lvl] = d.dx;
-        params['dy_d0' + lvl] = d.dx;
-        params['e_we_d0' + lvl] = d.e_we;
-        params['e_sn_d0' + lvl] = d.e_sn;
-        if (i > 0) {
-            params['i_parent_start'] = d.iParentStart;
-            params['j_parent_start'] = d.jParentStart;
-        }
-    });
-
-    resetSteps();
-    document.getElementById('statusPanel').classList.add('active');
-    // 显示错误信息区域
-    let errEl = document.getElementById('submitError');
-    if (!errEl) {
-        errEl = document.createElement('div');
-        errEl.id = 'submitError';
-        errEl.style.cssText = 'color:#c62828;background:#ffebee;padding:10px 14px;border-radius:6px;margin-top:12px;font-size:14px;display:none;';
-        document.getElementById('statusPanel').appendChild(errEl);
-    }
-    errEl.style.display = 'none';
-
-    fetch('/submit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params),
-    })
-    .then(r => {
-        if (!r.ok) return r.json().then(d => { throw new Error(d.error || '请求失败'); });
-        return r.json();
-    })
-    .then(data => {
-        if (data.error) { showSubmitError(data.error); return; }
-        currentTaskId = data.task_id;
-        document.getElementById('taskId').textContent = '任务: ' + currentTaskId;
-        if (data.needs_password) {
-            askPassword(() => {
-                fetch('/password', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ task_id: currentTaskId, password: window._hpcPassword }),
-                }).then(r => {
-                    if (!r.ok) return r.json().then(d => { throw new Error(d.error || '提交密码失败'); });
-                    return r.json();
-                }).then(d => {
-                    if (d.error) { showSubmitError(d.error); return; }
-                    startPolling(currentTaskId);
-                }).catch(e => showSubmitError(e.message));
-            });
-        } else {
-            startPolling(currentTaskId);
-        }
-    })
-    .catch(e => showSubmitError(e.message));
+    const qs = vizCurrentDomain ? '?domain='+encodeURIComponent(vizCurrentDomain) : '';
+    const [polygons, variables] = await Promise.all([
+        fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/polygons'+qs).then(fetchJsonOrError),
+        fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/variables'+qs).then(fetchJsonOrError),
+    ]);
+    vizGridData = polygons; vizVarData = variables;
+    vizCurrentVar = vizMeta.default_var || Object.keys(variables)[0]; vizCurrentTime = 0;
+    document.getElementById('headerInfo').textContent=`${vizMeta.file_name||vizId} | ${(domain==='all'?'全部边界+'+vizCurrentDomain:vizCurrentDomain||'单层').toUpperCase()} | ${polygons.length} 网格 | ${vizMeta.num_times||0} 时间步`;
+    populateVizControls(); drawVizGrids(); drawVizDomainBounds(); updateVizLegend(); fitVizView();
 }
-
-function showSubmitError(msg) {
-    const el = document.getElementById('submitError');
-    if (el) { el.textContent = ' ' + msg; el.style.display = 'block'; }
-}
-
-function askPassword(callback) {
-    hpcPasswordCallback = callback;
-    document.getElementById('passwordModal').classList.add('active');
-    document.getElementById('hpcPassword').value = '';
-    setTimeout(() => document.getElementById('hpcPassword').focus(), 100);
-}
-
-function confirmPassword() {
-    const pwd = document.getElementById('hpcPassword').value;
-    if (!pwd) { alert('请输入密码'); return; }
-    window._hpcPassword = pwd;
-    document.getElementById('passwordModal').classList.remove('active');
-    if (hpcPasswordCallback) hpcPasswordCallback();
-    hpcPasswordCallback = null;
-}
-
-function cancelPassword() {
-    document.getElementById('passwordModal').classList.remove('active');
-    hpcPasswordCallback = null;
-    if (currentTaskId) {
-        fetch('/cancel/' + currentTaskId, { method: 'POST' });
-    }
-}
-
-function startPolling(taskId, isRestore) {
-    // 持久化到 sessionStorage，页面刷新或返回时可恢复
-    sessionStorage.setItem('activeTaskId', taskId);
-
-    const evtSource = new EventSource('/stream/' + taskId);
-    evtSource.onmessage = function(e) {
-        const data = JSON.parse(e.data);
-        updateSteps(data);
-        if (data.status === 'done' || data.status === 'error') {
-            evtSource.close();
-            sessionStorage.removeItem('activeTaskId');
-            if (data.status === 'done' && data.viz_url) {
-                showCompletedState(data.viz_url);
-                if (!isRestore) {
-                    // 新提交：新标签页打开可视化，主页面保留进度面板
-                    window.open(data.viz_url, '_blank');
-                }
-            } else if (data.status === 'error') {
-                showSubmitError(data.error || '任务执行失败');
+async function loadDefaultViz(historyItems) {
+    try {
+        await loadVizById('default');
+    } catch(e) {
+        const first = (historyItems || []).find(item => item.has_viz && (item.sig || item.dir_name));
+        if (first) {
+            try {
+                await loadVizById(first.sig || first.dir_name);
+                return;
+            } catch(inner) {
+                console.error(inner);
             }
         }
-    };
-    evtSource.onerror = function() {
-        // SSE 连接异常（如任务不存在），清除恢复状态
-        evtSource.close();
-        sessionStorage.removeItem('activeTaskId');
-        document.getElementById('statusPanel').classList.remove('active');
-    };
-}
-
-function showCompletedState(vizUrl) {
-    // 在状态面板显示已完成信息和查看链接
-    resetSteps();
-    document.querySelectorAll('.steps li').forEach(el => {
-        el.classList.add('done');
-        el.querySelector('.step-icon').textContent = '✅';
-    });
-    document.getElementById('hpcLog').textContent = '任务已完成';
-    // 如果还没显示面板就显示
-    document.getElementById('statusPanel').classList.add('active');
-    // 添加查看按钮
-    const panel = document.getElementById('statusPanel');
-    let doneBtn = document.getElementById('doneViewBtn');
-    if (!doneBtn) {
-        doneBtn = document.createElement('button');
-        doneBtn.id = 'doneViewBtn';
-        doneBtn.className = 'btn btn-primary';
-        doneBtn.style.cssText = 'margin-top:12px;';
-        doneBtn.textContent = '查看可视化结果';
-        doneBtn.onclick = function() { window.open(vizUrl, '_blank'); };
-        panel.appendChild(doneBtn);
+        showVizEmpty('暂无可视化数据<br><small>请先提交任务或放置 wrfout 文件</small>');
     }
-    doneBtn.onclick = function() { window.open(vizUrl, '_blank'); };
+}
+function initVizMap() {
+    if (vizMap) { vizMap.remove(); vizMap=null; }
+    vizMap = L.map('vizMap', {zoomControl:true}).setView([vizMeta.center[1]||32, vizMeta.center[0]||119], (vizMeta.center?8:5));
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:18, attribution:'&copy; OpenStreetMap'}).addTo(vizMap);
+    populateVizControls(); drawVizGrids(); drawVizDomainBounds(); updateVizLegend();
+}
+function populateVizControls() {
+    const ds = document.getElementById('vizDomainSelect');
+    const domains = vizMeta.available_domains || (vizMeta.domains || []).map(d=>d.id) || [];
+    if (domains.length > 1) {
+        ds.style.display = 'inline-block';
+        const selected = ds.value || vizCurrentDomain || vizMeta.default_domain || domains[domains.length-1];
+        ds.innerHTML = domains.map(d=>`<option value="${d}" ${d===selected?'selected':''}>${d.toUpperCase()}</option>`).join('') + `<option value="all" ${selected==='all'?'selected':''}>全部层</option>`;
+    } else {
+        ds.style.display = 'none';
+    }
+    const vs = document.getElementById('vizVarSelect');
+    vs.innerHTML = Object.entries(vizVarData).map(([k,v])=>`<option value="${k}" ${k===vizCurrentVar?'selected':''}>${k} (${v.units})</option>`).join('');
+    const ts = document.getElementById('vizTimeSelect'), ab = document.getElementById('vizAnimateBtn');
+    if (vizMeta.has_multiple_times || vizMeta.num_times>1) {
+        ts.style.display='inline-block'; ab.style.display='inline-block';
+        ts.innerHTML = (vizMeta.time_labels||[]).map((t,i)=>`<option value="${i}">${t}</option>`).join('');
+        document.getElementById('vizTimeLabel').textContent = '时间: '+(vizMeta.time_labels||['-'])[0];
+    } else {
+        ts.style.display='none'; ab.style.display='none';
+        document.getElementById('vizTimeLabel').textContent = (vizMeta.time_labels&&vizMeta.time_labels[0]) ? '时间: '+vizMeta.time_labels[0] : '';
+    }
+}
+function onVizDomainChange() { reloadVizDomain().catch(e=>alert(e.message)); }
+function getVizColor(value, vkey) {
+    const info = vizVarData[vkey]; if(!info||info.min===info.max) return '#808080';
+    const norm = Math.max(0,Math.min(1,(value-info.min)/(info.max-info.min)));
+    const colors = [{colors:['#313695','#4575b4','#74add1','#abd9e9','#e0f3f8','#ffffbf','#fee090','#fdae61','#f46d43','#d73027']}][0].colors;
+    const idx = norm*(colors.length-1), iL=Math.floor(idx), iH=Math.ceil(idx);
+    if(iL===iH) return colors[iL];
+    const f=idx-iL, c1=colors[iL], c2=colors[iH];
+    const r1=parseInt(c1.slice(1,3),16),g1=parseInt(c1.slice(3,5),16),b1=parseInt(c1.slice(5,7),16);
+    const r2=parseInt(c2.slice(1,3),16),g2=parseInt(c2.slice(3,5),16),b2=parseInt(c2.slice(5,7),16);
+    return '#'+[Math.round(r1+(r2-r1)*f),Math.round(g1+(g2-g1)*f),Math.round(b1+(b2-b1)*f)].map(v=>v.toString(16).padStart(2,'0')).join('');
+}
+function drawVizGrids() {
+    vizOverlays.forEach(o=>vizMap.removeLayer(o)); vizOverlays=[];
+    const vals = vizVarData[vizCurrentVar].all_times_values[vizCurrentTime]; if(!vals) return;
+    vizGridData.forEach((g,i)=>{
+        const c = getVizColor(vals[i], vizCurrentVar);
+        const poly = L.polygon(g.points.map(p=>[p[1],p[0]]), {color:c,weight:1,opacity:.8,fillColor:c,fillOpacity:.6});
+        poly.bindPopup(`<b>${vizCurrentVar}</b>: ${vals[i].toFixed(2)} ${vizVarData[vizCurrentVar].units}<br>位置: ${g.center_lat.toFixed(2)}°N, ${g.center_lon.toFixed(2)}°E`);
+        poly.addTo(vizMap); vizOverlays.push(poly);
+    });
+}
+function drawVizDomainBounds() {
+    if (!vizMap) return;
+    vizBoundaryOverlays.forEach(o=>vizMap.removeLayer(o)); vizBoundaryOverlays=[];
+    const domains = vizMeta.domains || [];
+    const selected = document.getElementById('vizDomainSelect')?.value || vizCurrentDomain;
+    domains.forEach((d, idx)=>{
+        if (!d.bounds || !d.bounds.length) return;
+        if (selected !== 'all' && d.id !== vizCurrentDomain) {
+            // 单层模式仍保留其他层边界，但降低透明度，帮助识别嵌套关系。
+        }
+        const color = DOMAIN_COLORS[idx % DOMAIN_COLORS.length];
+        const opacity = (selected === 'all' || d.id === vizCurrentDomain) ? 0.95 : 0.35;
+        const poly = L.polygon(d.bounds.map(p=>[p[1],p[0]]), {color,weight:2,opacity,fill:false,dashArray:d.id===vizCurrentDomain?'':'6 4'});
+        poly.bindTooltip(d.label || d.id.toUpperCase(), {permanent:false});
+        poly.addTo(vizMap); vizBoundaryOverlays.push(poly);
+    });
+}
+function refreshVisibleVizStats() {
+    const panel = document.getElementById('vizStatsPanel');
+    if (panel && panel.classList.contains('active')) renderVizStats();
+}
+function onVizVarChange() { vizCurrentVar=document.getElementById('vizVarSelect').value; updateVizLegend(); if(vizOverlays.length) drawVizGrids(); refreshVisibleVizStats(); }
+function onVizTimeChange() { vizCurrentTime=parseInt(document.getElementById('vizTimeSelect').value); document.getElementById('vizTimeLabel').textContent='时间: '+vizMeta.time_labels[vizCurrentTime]; if(vizOverlays.length) drawVizGrids(); refreshVisibleVizStats(); }
+function toggleVizGrids() { if(vizOverlays.length){vizOverlays.forEach(o=>vizMap.removeLayer(o));vizOverlays=[];}else drawVizGrids(); }
+function toggleVizAnimate() {
+    const btn=document.getElementById('vizAnimateBtn');
+    if(vizAnimTimer){clearInterval(vizAnimTimer);vizAnimTimer=null;btn.textContent='▶ 播放';return;}
+    btn.textContent='⏸ 停止';
+    vizAnimTimer=setInterval(()=>{vizCurrentTime=(vizCurrentTime+1)%vizVarData[vizCurrentVar].num_times;document.getElementById('vizTimeSelect').value=vizCurrentTime;document.getElementById('vizTimeLabel').textContent='时间: '+vizMeta.time_labels[vizCurrentTime];if(vizOverlays.length)drawVizGrids();refreshVisibleVizStats();},1000);
+}
+function showVizStats() {
+    renderVizStats();
+    const panel = document.getElementById('vizStatsPanel');
+    if (panel) panel.classList.add('active');
+}
+function renderVizStats() {
+    if (!vizVarData || !vizVarData[vizCurrentVar]) return;
+    const vals=vizVarData[vizCurrentVar].all_times_values[vizCurrentTime];
+    if (!vals || !vals.length) return;
+    const mn=Math.min(...vals),mx=Math.max(...vals),avg=vals.reduce((a,b)=>a+b)/vals.length;
+    const units = vizVarData[vizCurrentVar].units || '';
+    const timeLabel = (vizMeta.time_labels || ['-'])[vizCurrentTime] || '-';
+    const panel = document.getElementById('vizStatsPanel');
+    if (!panel) return;
+    panel.innerHTML = `<strong>${vizCurrentVar}</strong> 时间: ${timeLabel}　最小值: ${mn.toFixed(2)} ${units}　最大值: ${mx.toFixed(2)} ${units}　平均值: ${avg.toFixed(2)} ${units}`;
+}
+function fitVizView() {
+    const pts=[]; vizGridData.forEach(g=>g.points.forEach(p=>pts.push([p[1],p[0]])));
+    if(pts.length) vizMap.fitBounds(pts);
+}
+function updateVizLegend() {
+    const info=vizVarData[vizCurrentVar]; if(!info) return;
+    document.getElementById('vizLegendTitle').textContent=`${vizCurrentVar} (${info.units})`;
+    document.getElementById('vizColorBar').style.background=`linear-gradient(to right, #313695, #4575b4, #74add1, #abd9e9, #e0f3f8, #ffffbf, #fee090, #fdae61, #f46d43, #d73027)`;
+    document.getElementById('vizLegendValues').textContent=`${info.min.toFixed(2)} ~ ${info.max.toFixed(2)}`;
 }
 
-function updateSteps(data) {
-    const stepIds = ['step_check', 'step_local', 'step_password', 'step_transfer', 'step_hpc_run', 'step_download', 'step_viz'];
-    stepIds.forEach((id, i) => {
-        const el = document.getElementById(id);
-        el.classList.remove('active', 'done', 'error');
-        const icon = el.querySelector('.step-icon');
-        if (i < data.current_step) { el.classList.add('done'); icon.textContent = '✅'; }
-        else if (i === data.current_step) { el.classList.add('active'); }
+// ==================== 配置模式：地图 + 域名 ====================
+async function initPickMap() {
+    if (typeof L === 'undefined') { document.getElementById('pickMap').innerHTML='地图加载失败'; return; }
+    const lat=parseFloat(document.getElementById('refLat').value)||32.048, lng=parseFloat(document.getElementById('refLon').value)||118.825;
+    pickMap = L.map('pickMap', {zoomControl:true}).setView([lat,lng],8);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:18, attribution:'&copy; OpenStreetMap'}).addTo(pickMap);
+    pickMarker = L.marker([lat,lng], {draggable:true}).addTo(pickMap);
+    // 地图点击
+    pickMap.on('click', e => { updateCenter(e.latlng.lng, e.latlng.lat); });
+    pickMarker.on('dragend', () => { const p=pickMarker.getLatLng(); updateCenter(p.lng, p.lat); });
+    // 鼠标拖拽框选
+    pickMap.on('mousedown', e => {
+        if (e.originalEvent.shiftKey) return; // Shift+click = normal pan
+        drawStart = [e.latlng.lat, e.latlng.lng];
+        if (drawingRect) pickMap.removeLayer(drawingRect);
+        drawingRect = L.rectangle([drawStart, drawStart], {color:'#ff9800',weight:2,dashArray:'5 5',fillOpacity:0.1}).addTo(pickMap);
+        pickMap.dragging.disable();
+        pickMap.on('mousemove', onDrawMove);
+        pickMap.on('mouseup', onDrawEnd);
     });
-    if (data.log) document.getElementById('hpcLog').textContent = data.log;
+    document.getElementById('refLat').addEventListener('change', ()=>{const l=parseFloat(document.getElementById('refLat').value)||32;const ln=parseFloat(document.getElementById('refLon').value)||119;pickMarker.setLatLng([l,ln]);pickMap.setView([l,ln],pickMap.getZoom());drawAllDomainRects();});
+    document.getElementById('refLon').addEventListener('change', ()=>{const l=parseFloat(document.getElementById('refLat').value)||32;const ln=parseFloat(document.getElementById('refLon').value)||119;pickMarker.setLatLng([l,ln]);pickMap.setView([l,ln],pickMap.getZoom());drawAllDomainRects();});
+    recomputeAllDomains(); updateDomainUI(); drawAllDomainRects();
+}
+function onDrawMove(e) {
+    if (!drawStart || !drawingRect) return;
+    drawingRect.setBounds([drawStart, [e.latlng.lat, e.latlng.lng]]);
+}
+function onDrawEnd(e) {
+    pickMap.dragging.enable();
+    pickMap.off('mousemove', onDrawMove);
+    pickMap.off('mouseup', onDrawEnd);
+    if (!drawStart || !drawingRect) return;
+    const bounds = drawingRect.getBounds();
+    const center = bounds.getCenter();
+    const level = getActiveDomainLevel();
+    const parentBounds = level > 1 ? domainBounds(level - 2) : null;
+    if (parentBounds && !parentBounds.contains(bounds.getSouthWest()) || parentBounds && !parentBounds.contains(bounds.getNorthEast())) {
+        alert(`D0${level} 必须完全位于 D0${level-1} 范围内`);
+        pickMap.removeLayer(drawingRect); drawingRect = null; drawStart = null;
+        drawAllDomainRects();
+        return;
+    }
+    if (level === 1) updateCenter(center.lng, center.lat, false);
+    ensureDomainStateFromInputs();
+    const d = domainConfigs[level-1];
+    const cosLat=Math.cos(center.lat*Math.PI/180);
+    const widthM = Math.abs(bounds.getEast() - bounds.getWest()) * METERS_PER_DEG * cosLat;
+    const heightM = Math.abs(bounds.getNorth() - bounds.getSouth()) * METERS_PER_DEG;
+    d.e_we = Math.max(10, Math.floor(widthM / d.dx) + 1);
+    d.e_sn = Math.max(10, Math.floor(heightM / d.dx) + 1);
+    if (level > 1) {
+        d.e_we = normalizeNestedGrid(d.e_we, d.grid_ratio);
+        d.e_sn = normalizeNestedGrid(d.e_sn, d.grid_ratio);
+    }
+    d.centerLat = center.lat;
+    d.centerLng = center.lng;
+    if (level > 1) updateChildParentStartFromCenter(level);
+    syncDomainInputs();
+    pickMap.removeLayer(drawingRect); drawingRect = null; drawStart = null;
+    updateDomainUI(); drawAllDomainRects();
+}
+function updateCenter(lng, lat, redraw=true) {
+    document.getElementById('refLat').value = lat.toFixed(3);
+    document.getElementById('refLon').value = lng.toFixed(3);
+    document.getElementById('mapLat').textContent = lat.toFixed(3);
+    document.getElementById('mapLng').textContent = lng.toFixed(3);
+    pickMarker.setLatLng([lat, lng]);
+    if (domainConfigs[0]) { domainConfigs[0].centerLat = lat; domainConfigs[0].centerLng = lng; }
+    if (redraw) drawAllDomainRects();
+}
 
-    // 更新终端日志
+// ==================== 域名计算 (outside-in) ====================
+function computeChildGrid(pEWe, pESn, ratio, pad) {
+    pad = pad || 8;
+    const iEW = pEWe - 2*pad, iSN = pESn - 2*pad;
+    const cEWm1 = Math.floor(iEW/ratio)*ratio, cSNm1 = Math.floor(iSN/ratio)*ratio;
+    return {e_we:cEWm1+1, e_sn:cSNm1+1, iPS:pad+1+Math.floor((iEW-cEWm1)/2), jPS:pad+1+Math.floor((iSN-cSNm1)/2)};
+}
+function normalizeNestedGrid(value, ratio) {
+    value = Math.max(10, parseInt(value) || 10);
+    ratio = Math.max(1, parseInt(ratio) || 1);
+    if (ratio <= 1) return value;
+    const lower = Math.max(10, Math.floor((value - 1) / ratio) * ratio + 1);
+    const upper = Math.max(10, Math.ceil((value - 1) / ratio) * ratio + 1);
+    return (value - lower) <= (upper - value) ? lower : upper;
+}
+function getActiveDomainLevel() {
+    return Math.max(1, Math.min(getDomainCount(), parseInt(document.getElementById('activeDomainLevel')?.value || 1)));
+}
+function ensureDomainStateFromInputs() {
+    const lat=parseFloat(document.getElementById('refLat').value)||32.048, lng=parseFloat(document.getElementById('refLon').value)||118.825;
+    const count = getDomainCount();
+    const next = [];
+    for (let i=1; i<=count; i++) {
+        const prev = domainConfigs[i-1] || {};
+        const parent = next[i-2];
+        const dx = parseInt(document.querySelector(`.domain-dx-sel[data-level="${i}"]`)?.value || (parent ? Math.round(parent.dx/3) : 27000));
+        const ratio = parent && dx ? Math.round(parent.dx/dx) : 1;
+        let e_we = Math.max(10, parseInt(document.getElementById('ewe_'+i)?.value || prev.e_we || (i===1 ? 100 : 61)));
+        let e_sn = Math.max(10, parseInt(document.getElementById('esn_'+i)?.value || prev.e_sn || (i===1 ? 80 : 49)));
+        if (i > 1) {
+            e_we = normalizeNestedGrid(e_we, ratio);
+            e_sn = normalizeNestedGrid(e_sn, ratio);
+        }
+        const iStart = i===1 ? 1 : Math.max(1, parseInt(document.getElementById('ips_'+i)?.value || prev.i_parent_start || 6));
+        const jStart = i===1 ? 1 : Math.max(1, parseInt(document.getElementById('jps_'+i)?.value || prev.j_parent_start || 6));
+        next.push({dx, dy:dx, e_we, e_sn, grid_ratio:ratio, i_parent_start:iStart, j_parent_start:jStart, centerLat:prev.centerLat, centerLng:prev.centerLng});
+    }
+    next[0].centerLat = lat;
+    next[0].centerLng = lng;
+    domainConfigs = next;
+    for (let i=2; i<=count; i++) updateChildCenterFromParentStart(i);
+}
+function recomputeAllDomains() {
+    ensureDomainStateFromInputs();
+}
+function getDomainCount() { return document.querySelectorAll('.domain-config-row').length; }
+function onPerDomainChange() { ensureDomainStateFromInputs(); syncDomainInputs(); updateDomainUI(); drawAllDomainRects(); }
+function onDomainInputChange() { ensureDomainStateFromInputs(); syncDomainInputs(); updateDomainUI(); drawAllDomainRects(); }
+function addNestedDomain() {
+    const count = getDomainCount(); if (count>=4) return;
+    ensureDomainStateFromInputs();
+    const newLvl = count+1, color = DOMAIN_COLORS[newLvl-1];
+    const parentDx = domainConfigs[count-1].dx, childDx = parentDx/3;
+    const opts = (newLvl===2?{9000:'9km',5000:'5km',3000:'3km',2000:'2km'}:newLvl===3?{3000:'3km',2000:'2km',1000:'1km'}:{2000:'2km',1000:'1km'});
+    const optsH = Object.entries(opts).map(([v,l])=>`<option value="${v}" ${parseInt(v)===Math.round(childDx)?'selected':''}>${l}</option>`).join('');
+    const child = computeChildGrid(domainConfigs[count-1].e_we, domainConfigs[count-1].e_sn, Math.round(parentDx/childDx), Math.max(4, 10-(newLvl-2)*3));
+    const row = document.createElement('div');
+    row.className='domain-config-row'; row.id='domainRow_'+newLvl;
+    row.innerHTML = `<span class="domain-tag" style="background:${color};">D0${newLvl}</span>
+        <label style="font-size:12px;">分辨率</label><select class="domain-dx-sel" data-level="${newLvl}" onchange="onPerDomainChange()">${optsH}</select>
+        <label style="font-size:12px;">e_we</label><input type="number" class="domain-num-input domain-e-sel" id="ewe_${newLvl}" value="${child.e_we}" min="10" max="500" onchange="onDomainInputChange()">
+        <label style="font-size:12px;">e_sn</label><input type="number" class="domain-num-input domain-e-sel" id="esn_${newLvl}" value="${child.e_sn}" min="10" max="500" onchange="onDomainInputChange()">
+        <label style="font-size:12px;">i_parent_start</label><input type="number" class="domain-num-input" id="ips_${newLvl}" value="${child.iPS}" min="1" onchange="onDomainInputChange()">
+        <label style="font-size:12px;">j_parent_start</label><input type="number" class="domain-num-input" id="jps_${newLvl}" value="${child.jPS}" min="1" onchange="onDomainInputChange()">
+        <span class="domain-grid-info" id="d0${newLvl}Coverage" style="font-size:11px;color:#999;margin-left:auto;"></span>
+        <button type="button" onclick="removeNestedDomain(${newLvl})" style="border:none;background:none;color:#e53935;cursor:pointer;font-size:16px;padding:0 4px;">×</button>`;
+    document.getElementById('domainConfigs').appendChild(row);
+    const activeSel = document.getElementById('activeDomainLevel');
+    if (activeSel) {
+        activeSel.insertAdjacentHTML('beforeend', `<option value="${newLvl}">D0${newLvl}</option>`);
+        activeSel.value = String(newLvl);
+    }
+    recomputeAllDomains(); updateDomainUI(); drawAllDomainRects();
+}
+function removeNestedDomain(level) {
+    const row = document.getElementById('domainRow_'+level); if(row) row.remove();
+    document.querySelectorAll('.domain-config-row').forEach((r,i)=>{
+        const lvl=i+1; r.id='domainRow_'+lvl;
+        const tag=r.querySelector('.domain-tag'); if(tag){tag.textContent='D0'+lvl;tag.style.background=DOMAIN_COLORS[lvl-1];}
+        const sel=r.querySelector('.domain-dx-sel'); if(sel) sel.setAttribute('data-level',lvl);
+        const cov=r.querySelector('[id$="Coverage"]'); if(cov) cov.id='d0'+lvl+'Coverage';
+    });
+    const activeSel = document.getElementById('activeDomainLevel');
+    if (activeSel) {
+        activeSel.innerHTML = Array.from({length:getDomainCount()}, (_,i)=>`<option value="${i+1}">D0${i+1}</option>`).join('');
+        activeSel.value = String(Math.min(level, getDomainCount()));
+    }
+    recomputeAllDomains(); updateDomainUI(); drawAllDomainRects();
+}
+function syncDomainInputs() {
+    domainConfigs.forEach((d,i)=>{
+        const lvl=i+1;
+        const ewe=document.getElementById('ewe_'+lvl), esn=document.getElementById('esn_'+lvl);
+        if(ewe) ewe.value=d.e_we;
+        if(esn) esn.value=d.e_sn;
+        const ips=document.getElementById('ips_'+lvl), jps=document.getElementById('jps_'+lvl);
+        if(ips) ips.value=d.i_parent_start;
+        if(jps) jps.value=d.j_parent_start;
+    });
+}
+function updateDomainUI() {
+    domainConfigs.forEach((d,i)=>{
+        const cov=document.getElementById('d0'+(i+1)+'Coverage');
+        if(cov) cov.textContent = `${d.e_we}×${d.e_sn} ≈${((d.e_we-1)*d.dx/1000).toFixed(0)}×${((d.e_sn-1)*d.dx/1000).toFixed(0)}km`;
+    });
+    const ts = 5*(domainConfigs[0].dx/1000);
+    document.getElementById('cflInfo').innerHTML=`<span class="cfl-ok">✓ CFL: time_step=${ts}s (5×${domainConfigs[0].dx/1000}km)</span>`;
+}
+function domainBounds(idx) {
+    const d = domainConfigs[idx];
+    if (!d) return null;
+    const lat = d.centerLat ?? (parseFloat(document.getElementById('refLat').value)||32.048);
+    const lng = d.centerLng ?? (parseFloat(document.getElementById('refLon').value)||118.825);
+    const cosLat=Math.cos(lat*Math.PI/180);
+    const hEW=(d.e_we-1)*d.dx/2, hNS=(d.e_sn-1)*d.dx/2;
+    const dLng=hEW/(METERS_PER_DEG*cosLat), dLat=hNS/METERS_PER_DEG;
+    return L.latLngBounds([[lat-dLat,lng-dLng],[lat+dLat,lng+dLng]]);
+}
+function updateChildCenterFromParentStart(level) {
+    const child = domainConfigs[level-1], parent = domainConfigs[level-2];
+    if (!child || !parent) return;
+    const pLat = parent.centerLat ?? (parseFloat(document.getElementById('refLat').value)||32.048);
+    const pLng = parent.centerLng ?? (parseFloat(document.getElementById('refLon').value)||118.825);
+    const pCos=Math.cos(pLat*Math.PI/180);
+    const parentWest = pLng - (((parent.e_we-1)*parent.dx/2)/(METERS_PER_DEG*pCos));
+    const parentSouth = pLat - (((parent.e_sn-1)*parent.dx/2)/METERS_PER_DEG);
+    const childWidthParent = (child.e_we - 1) / child.grid_ratio;
+    const childHeightParent = (child.e_sn - 1) / child.grid_ratio;
+    const centerI = (child.i_parent_start - 1) + childWidthParent / 2;
+    const centerJ = (child.j_parent_start - 1) + childHeightParent / 2;
+    child.centerLng = parentWest + (centerI * parent.dx) / (METERS_PER_DEG*pCos);
+    child.centerLat = parentSouth + (centerJ * parent.dx) / METERS_PER_DEG;
+}
+function updateChildParentStartFromCenter(level) {
+    const child = domainConfigs[level-1], parent = domainConfigs[level-2];
+    if (!child || !parent) return;
+    const pLat = parent.centerLat ?? (parseFloat(document.getElementById('refLat').value)||32.048);
+    const pLng = parent.centerLng ?? (parseFloat(document.getElementById('refLon').value)||118.825);
+    const pCos=Math.cos(pLat*Math.PI/180);
+    const parentWest = pLng - (((parent.e_we-1)*parent.dx/2)/(METERS_PER_DEG*pCos));
+    const parentSouth = pLat - (((parent.e_sn-1)*parent.dx/2)/METERS_PER_DEG);
+    const childWidthParent = (child.e_we - 1) / child.grid_ratio;
+    const childHeightParent = (child.e_sn - 1) / child.grid_ratio;
+    const centerI = ((child.centerLng - parentWest) * METERS_PER_DEG*pCos) / parent.dx;
+    const centerJ = ((child.centerLat - parentSouth) * METERS_PER_DEG) / parent.dx;
+    child.i_parent_start = Math.max(1, Math.round(centerI - childWidthParent / 2) + 1);
+    child.j_parent_start = Math.max(1, Math.round(centerJ - childHeightParent / 2) + 1);
+}
+function drawAllDomainRects() {
+    if (!pickMap) return;
+    ensureDomainStateFromInputs();
+    const activeLevel = getActiveDomainLevel();
+    DOMAIN_OVERLAYS.splice(0).forEach(o=>pickMap.removeLayer(o));
+    domainConfigs.forEach((d,i)=>{
+        const b = domainBounds(i);
+        if (!b) return;
+        const sw=b.getSouthWest(), ne=b.getNorthEast();
+        const poly = L.polygon([[sw.lat,sw.lng],[sw.lat,ne.lng],[ne.lat,ne.lng],[ne.lat,sw.lng]], {
+            color:DOMAIN_COLORS[i], weight:(i+1)===activeLevel?4:(i===0?3:2), opacity:.9, fillColor:DOMAIN_COLORS[i], fillOpacity:.06, dashArray:(i+1)===activeLevel?'':'6 6'
+        }).addTo(pickMap);
+        poly.bindTooltip(`D0${i+1}`, {permanent:false});
+        DOMAIN_OVERLAYS.push(poly);
+    });
+}
+
+// ==================== 物理方案 ====================
+function initExpertPanel() {
+    ['mp_physics','cu_physics','ra_lw_physics','ra_sw_physics','bl_pbl_physics','sf_sfclay_physics','sf_surface_physics','sf_urban_physics','num_soil_layers','num_land_cat','radt'].forEach(k=>{
+        const sel=document.getElementById(k); if(!sel||!PHYSICS_OPTIONS_JS[k]) return;
+        sel.innerHTML=Object.entries(PHYSICS_OPTIONS_JS[k]).map(([v,l])=>`<option value="${v}">${v} - ${l}</option>`).join('');
+    });
+    onPresetChange();
+}
+function onPresetChange() {
+    const preset=document.getElementById('physicsPreset').value;
+    const vals=PHYSICS_PRESETS_JS[preset]; if(!vals) return;
+    Object.entries(vals).forEach(([k,v])=>{const sel=document.getElementById(k);if(sel)sel.value=v;});
+    validateCompat();
+}
+function toggleExpertPanel() {
+    expertExpanded=!expertExpanded;
+    document.getElementById('expertPanel').style.display=expertExpanded?'block':'none';
+    document.getElementById('expertToggle').textContent=expertExpanded?'收起专家面板 ▾':'展开专家面板 ▸';
+}
+function onExpertChange() { document.getElementById('physicsPreset').value=''; validateCompat(); }
+function validateCompat() {
+    const warn=document.getElementById('compatWarning');
+    const warns=[];
+    document.querySelectorAll('.param-incompat').forEach(e=>e.classList.remove('param-incompat'));
+    COMPAT_RULES_JS.forEach(([cf,cv,rf,al])=>{
+        const ce=document.getElementById(cf), re=document.getElementById(rf);
+        if(ce&&re&&parseInt(ce.value)===cv&&!al.includes(parseInt(re.value))) {
+            const fg=document.getElementById('fg_'+rf); if(fg)fg.classList.add('param-incompat');
+            warns.push(`${cf}=${cv} → ${rf}=${al.join('/')}`);
+        }
+    });
+    if(warns.length>0){warn.textContent='⚠️ 兼容性警告: '+warns.join('; ');warn.classList.add('show');}
+    else warn.classList.remove('show');
+}
+function onDataSourceChange() {
+    document.getElementById('num_metgrid_levels').value = document.getElementById('dataSource').value==='gfs'?'34':'38';
+    // GFS 推荐 D01=27km
+    if(document.getElementById('dataSource').value==='gfs') {
+        document.querySelector('.domain-dx-sel[data-level="1"]').value='27000';
+        onPerDomainChange();
+    }
+}
+
+// ==================== 提交任务 ====================
+function validateForm() {
+    const lat=parseFloat(document.getElementById('refLat').value), lon=parseFloat(document.getElementById('refLon').value);
+    if(isNaN(lat)||lat<-90||lat>90) { alert('纬度无效'); return false; }
+    if(isNaN(lon)||lon<-180||lon>180) { alert('经度无效'); return false; }
+    const sd=new Date(document.getElementById('startDate').value+'T'+(document.getElementById('startHour').value||'00')+':00:00');
+    const ed=new Date(document.getElementById('endDate').value+'T'+(document.getElementById('endHour').value||'00')+':00:00');
+    if(isNaN(sd.getTime())||isNaN(ed.getTime())) { alert('日期无效'); return false; }
+    if(ed<=sd) { alert('结束时间必须晚于开始时间'); return false; }
+    if((ed-sd)/(86400000)>30) { alert('时间跨度不超过30天'); return false; }
+    return true;
+}
+function submitTask() {
+    if(!validateForm()) return;
+    recomputeAllDomains();
+    const params = {
+        start_year:parseInt(document.getElementById('startDate').value.split('-')[0]),
+        start_month:parseInt(document.getElementById('startDate').value.split('-')[1]),
+        start_day:parseInt(document.getElementById('startDate').value.split('-')[2]),
+        start_hour:parseInt(document.getElementById('startHour').value),
+        end_year:parseInt(document.getElementById('endDate').value.split('-')[0]),
+        end_month:parseInt(document.getElementById('endDate').value.split('-')[1]),
+        end_day:parseInt(document.getElementById('endDate').value.split('-')[2]),
+        end_hour:parseInt(document.getElementById('endHour').value),
+        ref_lat:parseFloat(document.getElementById('refLat').value),
+        ref_lon:parseFloat(document.getElementById('refLon').value),
+    };
+    params.data_source = document.getElementById('dataSource').value;
+    const physPreset = document.getElementById('physicsPreset').value;
+    if(physPreset&&PHYSICS_PRESETS_JS[physPreset]) params.physics_preset = physPreset;
+    let invalidPhysics = false;
+    ['mp_physics','cu_physics','ra_lw_physics','ra_sw_physics','bl_pbl_physics','sf_sfclay_physics','sf_surface_physics','sf_urban_physics','num_soil_layers','num_land_cat','radt','num_metgrid_levels'].forEach(k=>{
+        const el=document.getElementById(k);
+        if(!el || invalidPhysics) return;
+        const val = parseInt(el.value);
+        if(Number.isNaN(val)) { invalidPhysics = true; return; }
+        params[k]=val;
+    });
+    if(invalidPhysics) { alert('物理参数未初始化，请刷新页面后重试'); return; }
+    params.max_dom = domainConfigs.length;
+    domainConfigs.forEach((d,i)=>{
+        const lvl=i+1;
+        params['dx_d0'+lvl]=d.dx; params['dy_d0'+lvl]=d.dx;
+        params['e_we_d0'+lvl]=d.e_we; params['e_sn_d0'+lvl]=d.e_sn;
+        if(i>0){
+            params['i_parent_start_d0'+lvl]=d.i_parent_start;
+            params['j_parent_start_d0'+lvl]=d.j_parent_start;
+            params['grid_ratio_d0'+lvl]=d.grid_ratio;
+        }
+    });
+
+    fetch('/submit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(params)})
+    .then(fetchJsonOrError)
+    .then(data=>{
+        if(data.error){alert(data.error);return;}
+        window.location.href = '/task/' + data.task_id;
+    }).catch(e=>alert(e.message));
+}
+
+// ==================== 多任务管理 ====================
+function startTaskPolling(taskId) {
+    if (!activeTasks[taskId]) {
+        activeTasks[taskId] = {id:taskId, status:'pending', logs:[], viz_url:null, es:null};
+    }
+    addTaskTab(taskId);
+    selectTask(taskId);
+    const es = new EventSource('/stream/'+taskId);
+    activeTasks[taskId].es = es;
+    es.onmessage = function(e) {
+        const data = JSON.parse(e.data);
+        const t = activeTasks[taskId]; if(!t) return;
+        t.status = data.status; t.current_step = data.current_step; t.log = data.log;
+        if(data.logs) t.logs = data.logs;
+        if(data.viz_url) t.viz_url = data.viz_url;
+        updateTaskTab(taskId);
+        if(selectedTaskId===taskId) updateTaskDetail(taskId);
+        if(data.status==='done'||data.status==='error'||data.status==='cancelled') {
+            es.close(); t.es = null;
+            updateTaskTab(taskId);
+            if(data.status==='done'&&data.viz_url) { t.viz_url=data.viz_url; if(selectedTaskId===taskId) updateTaskDetail(taskId); }
+            showTaskEndModal(taskId, data);
+        }
+    };
+    es.onerror = ()=>{ es.close(); const t=activeTasks[taskId]; if(t) t.es=null; };
+}
+function addTaskTab(taskId) {
+    if (document.getElementById('tab_'+taskId)) return;
+    const tab = document.createElement('div');
+    tab.className='task-tab'; tab.id='tab_'+taskId;
+    tab.onclick = ()=>selectTask(taskId);
+    tab.innerHTML = `<span class="tab-status">⏳</span><span class="tab-label">任务 ${taskId.slice(0,6)}</span><span class="tab-close" onclick="event.stopPropagation();removeTask('${taskId}')">×</span>`;
+    document.getElementById('taskTabs').appendChild(tab);
+    document.getElementById('taskBar').classList.add('active');
+}
+function selectTask(taskId) {
+    selectedTaskId = taskId;
+    document.querySelectorAll('.task-tab').forEach(t=>t.classList.remove('active'));
+    const tab = document.getElementById('tab_'+taskId); if(tab) tab.classList.add('active');
+    document.getElementById('taskDetail').classList.add('active');
+    updateTaskDetail(taskId);
+}
+function updateTaskTab(taskId) {
+    const tab = document.getElementById('tab_'+taskId); if(!tab) return;
+    const t = activeTasks[taskId]; if(!t) return;
+    const statusIcons = {pending:'⏳',running:'🔄',done:'✅',error:'❌',cancelled:'⏹'};
+    tab.querySelector('.tab-status').textContent = statusIcons[t.status]||'⏳';
+    const stepNames = ['检查','本地','密码','传输','WRF','下载','可视化'];
+    const step = (t.current_step||0);
+    tab.querySelector('.tab-label').textContent = `任务${taskId.slice(0,6)} ${stepNames[step]||''}`;
+    if(t.status==='done') tab.querySelector('.tab-label').textContent = `任务${taskId.slice(0,6)} 完成`;
+}
+function updateTaskDetail(taskId) {
+    const t = activeTasks[taskId]; if(!t) return;
+    const stepNames = ['检查参数','本地处理','等待密码','传输脚本','WRF模拟','下载结果','生成可视化'];
+    const stepIcons = ['🔍','📂','🔐','📤','🖥','📥','🎨'];
+    let stepsHtml = '<ul class="steps">';
+    for(let i=0;i<7;i++) {
+        let cls = ''; let icon = stepIcons[i];
+        if(i<(t.current_step||0)) cls='done';
+        else if(i===(t.current_step||0)&&t.status==='running') cls='active';
+        else if(t.status==='error'&&i===(t.current_step||0)) cls='error';
+        stepsHtml += `<li class="${cls}"><span class="step-icon">${icon}</span><div class="step-label">${stepNames[i]}</div></li>`;
+    }
+    stepsHtml += '</ul>';
+    document.getElementById('taskDetailSteps').innerHTML = stepsHtml;
+    // 日志终端
     const term = document.getElementById('taskTerminal');
-    const tc = document.getElementById('terminalContent');
-    if (data.logs && data.logs.length > 0) {
-        term.style.display = 'block';
-        let html = '';
-        data.logs.forEach(l => {
-            const text = l.text || '';
-            let cls = 'log-line';
-            if (text.startsWith('  $') || text.startsWith('[命令]')) cls += ' log-cmd';
-            else if (text.startsWith('[成功]') || text.includes('✓')) cls += ' log-ok';
-            else if (text.startsWith('[错误]') || text.includes('✗') || text.includes('!')) cls += ' log-err';
-            else if (text.startsWith('[轮询]') || text.startsWith('  >')) cls += ' log-warn';
-            html += '<div class="' + cls + '"><span class="log-time">' + l.time + '</span> ' + escapeHtml(text) + '</div>';
-        });
-        tc.innerHTML = html;
+    const termContent = document.getElementById('terminalContent');
+    if(t.logs&&t.logs.length>0) {
+        term.classList.add('active');
+        termContent.innerHTML = t.logs.map(l=>{
+            let cls='log-line';
+            if(l.text.startsWith('[错误')||l.text.startsWith('[ERROR')) cls+=' log-err';
+            else if(l.text.startsWith('[成功')||l.text.startsWith('[系统]')) cls+=' log-ok';
+            else if(l.text.startsWith('[轮询')||l.text.startsWith('[下载')) cls+=' log-warn';
+            return `<div class="${cls}"><span class="log-time">${l.time}</span>${l.text.replace(/</g,'&lt;')}</div>`;
+        }).join('');
         term.scrollTop = term.scrollHeight;
     }
+    // 按钮
+    document.getElementById('cancelTaskBtn').style.display = (t.status==='running'||t.status==='pending')?'inline-block':'none';
+    document.getElementById('viewResultBtn').style.display = (t.status==='done'&&t.viz_url)?'inline-block':'none';
 }
-
-function escapeHtml(s) {
-    return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-}
-
-function resetSteps() {
-    document.querySelectorAll('.steps li').forEach(el => {
-        el.classList.remove('active', 'done', 'error');
-        el.querySelector('.step-icon').textContent = '⏳';
+function cancelActiveTask() {
+    if(!selectedTaskId) return;
+    if(!confirm('确定要结束此任务吗？')) return;
+    fetch('/cancel/'+selectedTaskId, {method:'POST'}).then(()=>{
+        const taskId = selectedTaskId;
+        const t=activeTasks[taskId]; if(t){t.status='cancelled'; if(t.es)t.es.close();}
+        updateTaskTab(taskId); updateTaskDetail(taskId);
+        showTaskEndModal(taskId, {status:'cancelled'});
     });
 }
+function viewTaskResult() {
+    const t=activeTasks[selectedTaskId]; if(t&&t.viz_url) window.open(t.viz_url,'_blank');
+}
+function showTaskEndModal(taskId, data) {
+    selectedTaskId = taskId;
+    const t = activeTasks[taskId] || data;
+    const modal = document.getElementById('taskEndModal');
+    const title = document.getElementById('taskEndTitle');
+    const message = document.getElementById('taskEndMessage');
+    const resultBtn = document.getElementById('taskEndResultBtn');
+    resultBtn.style.display = 'none';
+    if (data.status === 'done') {
+        title.textContent = '任务已完成';
+        message.textContent = '可视化结果已生成，可以查看结果或返回首页。';
+        if (t.viz_url) resultBtn.style.display = 'inline-block';
+    } else if (data.status === 'cancelled') {
+        title.textContent = '任务已取消';
+        message.textContent = '当前任务已停止，可以返回首页。';
+    } else {
+        title.textContent = '任务失败';
+        message.textContent = data.error || t.remote_error_summary || '任务执行失败，请查看运行日志。';
+    }
+    modal.classList.add('active');
+}
+function removeTask(taskId) {
+    if(activeTasks[taskId]&&activeTasks[taskId].status==='running') {
+        if(!confirm('任务仍在运行，确定要移除吗？')) return;
+        fetch('/cancel/'+taskId, {method:'POST'});
+    }
+    const t=activeTasks[taskId]; if(t&&t.es) t.es.close();
+    delete activeTasks[taskId];
+    const tab=document.getElementById('tab_'+taskId); if(tab) tab.remove();
+    if(selectedTaskId===taskId) {
+        selectedTaskId=null;
+        document.getElementById('taskDetail').classList.remove('active');
+        const remaining=Object.keys(activeTasks);
+        if(remaining.length>0) selectTask(remaining[0]);
+    }
+    if(Object.keys(activeTasks).length===0) document.getElementById('taskBar').classList.remove('active');
+}
 
-// 加载历史任务列表
+// ==================== 密码模态框 ====================
+function askPassword(cb) { hpcPasswordCallback=cb; document.getElementById('passwordModal').classList.add('active'); }
+function confirmPassword() { window._hpcPassword=document.getElementById('hpcPassword').value; document.getElementById('passwordModal').classList.remove('active'); if(hpcPasswordCallback) hpcPasswordCallback(); }
+function cancelPassword() { document.getElementById('passwordModal').classList.remove('active'); hpcPasswordCallback=null; if(currentTaskId) fetch('/cancel/'+currentTaskId,{method:'POST'}); }
+
+// ==================== 历史任务 ====================
 async function loadHistory() {
-    const el = document.getElementById('historyList');
     try {
-        const r = await fetch('/api/history');
-        if (!r.ok) throw new Error('加载失败');
-        const items = await r.json();
-        if (!items || items.length === 0) {
-            el.innerHTML = '<div class="hist-empty">暂无历史任务</div>';
-            return;
-        }
-        let html = '';
-        items.forEach(item => {
-            const startStr = item.start.slice(0,4)+'-'+item.start.slice(4,6)+'-'+item.start.slice(6,8);
-            const endStr = item.end.slice(0,4)+'-'+item.end.slice(4,6)+'-'+item.end.slice(6,8);
-            const href = item.view_url || '#';
-            const clickAction = item.view_url
-                ? 'window.open(\''+href+'\',\'_blank\')'
-                : 'generateViz(this,\''+item.dir_name+'\',\''+item.start+'\',\''+item.end+'\',\''+item.lat+'\',\''+item.lon+'\',\''+item.sig+'\')';
-            html += '<div class="hist-item" onclick="'+clickAction+'">'
-                + '<div class="h-date">' + startStr + ' ~ ' + endStr + '</div>'
-                + '<div class="h-coord">' + item.lat + ', ' + item.lon
-                + (item.wrfout_count > 0 ? ' &nbsp; ' + item.wrfout_count + ' 个文件' : '')
-                + '</div>'
-                + '<div>' + (item.has_viz
-                    ? '<span class="h-status ok">查看可视化</span>'
-                    : '<span class="h-status wait">生成可视化...</span>')
-                + '</div></div>';
-        });
-        el.innerHTML = html;
+        const data=await fetch('/api/history').then(fetchJsonOrError);
+        const el=document.getElementById('historyList');
+        if(!data.length){el.innerHTML='<div class="hist-empty">暂无历史任务</div>';return data;}
+        el.innerHTML = data.map(item=>{
+            const sd=item.start, ed=item.end;
+            const startStr=`${sd.slice(0,4)}-${sd.slice(4,6)}-${sd.slice(6,8)}`, endStr=`${ed.slice(0,4)}-${ed.slice(4,6)}-${ed.slice(6,8)}`;
+            const vizId = item.sig || item.dir_name;
+            const deleteButton = vizId === 'default' ? '' : `<button class="hist-delete" onclick="event.stopPropagation();deleteHistory('${vizId}')">删除</button>`;
+            return `<div class="hist-item" onclick="loadHistoryViz('${vizId}')">
+                <div class="hist-item-row">
+                    <div class="hist-main">
+                        <div class="h-date">${startStr} ~ ${endStr}</div>
+                        <div class="h-coord">${item.display_id || `${item.lat}, ${item.lon}`}</div>
+                        <div class="h-coord">${item.data_source ? item.data_source.toUpperCase() + ' · ' : ''}${item.max_dom || 1}层 · ${item.lat}, ${item.lon}</div>
+                        <div>${item.has_viz?'<span class="h-status ok">查看</span>':'<span class="h-status wait">生成</span>'}</div>
+                    </div>
+                    ${deleteButton}
+                </div>
+            </div>`;
+        }).join('');
+        return data;
+    } catch(e) { document.getElementById('historyList').innerHTML='<div class="hist-empty">加载失败</div>'; return []; }
+}
+async function loadHistoryViz(vizId) {
+    try {
+        await loadVizById(vizId);
+    } catch(e) { alert(e.message || '数据加载失败'); }
+}
+async function deleteHistory(vizId) {
+    if(!vizId) return;
+    if(!confirm('确定删除此历史结果吗？删除后不可恢复。')) return;
+    const r = await fetch('/api/history/'+encodeURIComponent(vizId), {method:'DELETE'});
+    try {
+        await fetchJsonOrError(r);
+    } catch(e) { alert(e.message || '删除失败'); return; }
+    await loadHistory();
+    const currentResult = new URLSearchParams(window.location.search).get('viz');
+    if(currentResult === vizId) window.location.href = '/';
+}
+async function loadRunningTasks() {
+    const el = document.getElementById('runningTaskList');
+    if(!el) return;
+    try {
+        const data = await fetch('/api/tasks').then(fetchJsonOrError);
+        if(!data.length) { el.innerHTML = '<div class="hist-empty">暂无运行中任务</div>'; return; }
+        const labels = {pending:'等待中',running:'运行中',password:'等待密码'};
+        el.innerHTML = data.map(t => {
+            const p = t.params || {};
+            const title = `任务 ${t.id.slice(0, 8)} · ${labels[t.status] || t.status}`;
+            const meta = `${p.start_year || ''}-${String(p.start_month || '').padStart(2,'0')}-${String(p.start_day || '').padStart(2,'0')} 至 ${p.end_year || ''}-${String(p.end_month || '').padStart(2,'0')}-${String(p.end_day || '').padStart(2,'0')}`;
+            return `<a class="running-item" href="/task/${t.id}"><div class="running-title">${title}</div><div class="running-meta">${meta}</div></a>`;
+        }).join('');
     } catch(e) {
         el.innerHTML = '<div class="hist-empty">加载失败</div>';
     }
 }
 
-async function generateViz(el, dirName, start, end, lat, lon, sig) {
-    el.style.opacity = '0.6';
-    el.querySelector('.h-status').textContent = '生成中...';
+// ==================== 初始化 ====================
+window.addEventListener('DOMContentLoaded', async ()=>{
+    initDefaultDates();
+    const params = new URLSearchParams(window.location.search);
+    const initialViz = params.get('viz');
+    let historyItems = [];
     try {
-        const r = await fetch('/api/generate-viz', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({dir_name: dirName, start: start, end: end, lat: parseFloat(lat), lon: parseFloat(lon), sig: sig}),
-        });
-        const data = await r.json();
-        if (data.view_url) {
-            el.onclick = function(){ window.open(data.view_url, '_blank'); };
-            el.style.opacity = '1';
-            el.querySelector('.h-status').textContent = '查看可视化';
-            el.querySelector('.h-status').className = 'h-status ok';
-        } else {
-            throw new Error(data.error || '生成失败');
-        }
+        historyItems = await loadHistory() || [];
     } catch(e) {
-        el.style.opacity = '1';
-        el.querySelector('.h-status').textContent = '生成失败，点击重试';
+        historyItems = [];
+    }
+    if(initialViz) {
+        loadHistoryViz(initialViz);
+    } else {
+        loadDefaultViz(historyItems);
+    }
+    loadRunningTasks();
+    setInterval(loadRunningTasks, 5000);
+});
+</script>
+</body>
+</html>
+"""
+
+CONFIG_HTML = (
+    INDEX_HTML
+    .replace(
+        "@media (max-width: 1000px) { .layout { flex-direction: column; } .sidebar { width: auto; } }",
+        ".config-page .sidebar, .config-page #taskBar, .config-page #passwordModal { display: none !important; }\n"
+        ".config-page .main { max-width: 1050px; margin: 0 auto; }\n"
+        ".config-page .layout { justify-content: center; }\n"
+        "@media (max-width: 1000px) { .layout { flex-direction: column; } .sidebar { width: auto; } }",
+    )
+    .replace("<body>", '<body class="config-page">')
+    .replace(
+        "window.addEventListener('DOMContentLoaded', async ()=>{\n"
+        "    initDefaultDates();\n"
+        "    const params = new URLSearchParams(window.location.search);\n"
+        "    const initialViz = params.get('viz');\n"
+        "    let historyItems = [];\n"
+        "    try {\n"
+        "        historyItems = await loadHistory() || [];\n"
+        "    } catch(e) {\n"
+        "        historyItems = [];\n"
+        "    }\n"
+        "    if(initialViz) {\n"
+        "        loadHistoryViz(initialViz);\n"
+        "    } else {\n"
+        "        loadDefaultViz(historyItems);\n"
+        "    }\n"
+        "    loadRunningTasks();\n"
+        "    setInterval(loadRunningTasks, 5000);\n"
+        "});",
+        "window.addEventListener('DOMContentLoaded', ()=>{\n"
+        "    initDefaultDates();\n"
+        "    openConfigPanel();\n"
+        "});",
+    )
+)
+
+TASK_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>任务跟踪 - WRF 气象数据可视化系统</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f0f2f5; color: #333; }
+.header { background: linear-gradient(135deg, #1a73e8, #0d47a1); color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+.header h1 { font-size: 20px; }
+.header p { font-size: 13px; opacity: .85; }
+.wrap { max-width: 1180px; margin: 18px auto; padding: 0 15px; }
+.task-grid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 15px; align-items: start; }
+.card { background: #fff; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.1); padding: 20px; margin-bottom: 15px; }
+.task-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; margin-bottom: 14px; flex-wrap: wrap; }
+.task-id { font-family: "SF Mono", Menlo, monospace; color: #555; font-size: 13px; }
+.badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #e3f2fd; color: #0d47a1; }
+.badge.done { background: #e8f5e9; color: #2e7d32; }
+.badge.error { background: #ffebee; color: #c62828; }
+.badge.cancelled { background: #eeeeee; color: #555; }
+.flow-steps { list-style: none; padding: 0; position: relative; }
+.flow-steps li { position: relative; display: flex; gap: 10px; padding: 8px 0 12px 0; font-size: 14px; }
+.flow-steps li:not(:last-child)::after { content: ""; position: absolute; left: 13px; top: 31px; bottom: -3px; width: 2px; background: #d8dde8; }
+.flow-steps li.done:not(:last-child)::after { background: #66bb6a; }
+.flow-steps li.active:not(:last-child)::after { background: linear-gradient(#1a73e8, #d8dde8); }
+.step-icon { z-index: 1; flex: 0 0 28px; height: 28px; border-radius: 999px; background: #eef1f7; color: #556; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; }
+.flow-steps li.done .step-icon { background: #66bb6a; color: #fff; }
+.flow-steps li.active .step-icon { background: #1a73e8; color: #fff; }
+.flow-steps li.error .step-icon { background: #e53935; color: #fff; }
+.step-label { flex: 1; }
+.step-title { font-weight: 700; color: #333; }
+.step-state { margin-top: 2px; font-size: 12px; color: #777; }
+.terminal { background: #1e1e1e; color: #d4d4d4; padding: 12px; border-radius: 8px; font-family: "SF Mono", Menlo, monospace; font-size: 12px; height: 330px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+.log-line { padding: 1px 0; }
+.log-time { color: #6a9955; margin-right: 8px; }
+.log-ok { color: #4ec9b0; }
+.log-warn { color: #dcdcaa; }
+.log-err { color: #f48771; }
+.actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+.btn { padding: 10px 18px; border-radius: 8px; font-size: 14px; font-weight: 700; border: none; cursor: pointer; text-decoration: none; display: inline-block; }
+.btn-primary { background: #1a73e8; color: #fff; }
+.btn-secondary { background: #e8eaf6; color: #333; }
+.btn-danger { background: #e53935; color: #fff; }
+.password-box { display: none; border: 1px solid #ffe0b2; background: #fff8e1; border-radius: 8px; padding: 14px; margin-bottom: 15px; }
+.password-box.active { display: block; }
+.password-row { display: flex; gap: 8px; margin-top: 8px; }
+.password-row input { flex: 1; padding: 10px 12px; border: 1px solid #ddd; border-radius: 8px; font-size: 14px; }
+.param-list { display: grid; gap: 10px; font-size: 13px; }
+.param-row { display: flex; justify-content: space-between; gap: 10px; border-bottom: 1px solid #eee; padding-bottom: 8px; }
+.param-row span:first-child { color: #666; }
+.domain-pill { display: block; margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: #f5f8ff; color: #0d47a1; font-family: "SF Mono", Menlo, monospace; font-size: 12px; }
+.final-modal-overlay { display:none; position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:9999; align-items:center; justify-content:center; padding:20px; }
+.final-modal-overlay.active { display:flex; }
+.final-modal { background:#fff; border-radius:12px; padding:22px; max-width:480px; width:100%; box-shadow:0 18px 60px rgba(0,0,0,.25); }
+.final-modal h3 { font-size:18px; margin-bottom:8px; }
+.final-modal p { color:#555; font-size:14px; line-height:1.6; margin-bottom:14px; }
+.final-modal-actions { display:flex; gap:10px; justify-content:flex-end; flex-wrap:wrap; }
+@media (max-width: 900px) { .task-grid { grid-template-columns: 1fr; } }
+@media (max-width: 600px) { .password-row { flex-direction: column; } .header { align-items: flex-start; flex-direction: column; gap: 6px; } .header-actions { justify-content: flex-start; } }
+</style>
+</head>
+<body>
+<div class="header">
+    <div><h1>WRF 任务跟踪</h1><p>参数检查 · 超算模拟 · 下载结果 · 生成可视化</p></div>
+    <div class="header-actions">
+        <a class="btn btn-secondary" href="/config">返回配置页面</a>
+        <a class="btn btn-secondary" href="/">返回首页</a>
+    </div>
+</div>
+<div class="wrap">
+    <div class="task-grid">
+    <div>
+        <div class="card">
+            <div class="task-head">
+                <div>
+                    <h2>任务状态</h2>
+                    <div class="task-id" id="taskId"></div>
+                </div>
+                <span class="badge" id="taskStatus">加载中</span>
+            </div>
+            <div class="password-box" id="passwordBox">
+                <strong>需要超算密码</strong>
+                <div style="font-size:13px;color:#666;margin-top:4px;">密码只发送给当前任务，不会出现在任务列表 API 中。</div>
+                <div class="password-row">
+                    <input type="password" id="hpcPassword" placeholder="输入超算 chaosuan 登录密码" onkeydown="if(event.key==='Enter')submitPassword()">
+                    <button class="btn btn-primary" onclick="submitPassword()">提交密码</button>
+                </div>
+            </div>
+            <div class="actions">
+                <button class="btn btn-danger" id="cancelBtn" onclick="cancelTask()">结束任务</button>
+                <a class="btn btn-primary" id="resultBtn" style="display:none;" href="/">查看结果</a>
+                <a class="btn btn-secondary" href="/config">返回配置页面</a>
+                <a class="btn btn-secondary" href="/">返回首页</a>
+            </div>
+        </div>
+        <div class="card">
+            <h2 style="font-size:16px;margin-bottom:10px;">运行日志</h2>
+            <div class="terminal" id="terminal"></div>
+        </div>
+    </div>
+    <div>
+        <div class="card">
+            <h2 style="font-size:16px;margin-bottom:10px;">任务流程</h2>
+            <ul class="flow-steps" id="steps"></ul>
+        </div>
+        <div class="card">
+            <h2 style="font-size:16px;margin-bottom:10px;">配置参数</h2>
+            <div id="paramSummary" class="param-list">加载中...</div>
+        </div>
+    </div>
+    </div>
+</div>
+<div class="final-modal-overlay" id="finalModal">
+    <div class="final-modal">
+        <h3 id="finalTitle">任务结束</h3>
+        <p id="finalMessage"></p>
+        <div class="final-modal-actions">
+            <a class="btn btn-primary" id="finalResultBtn" href="/" style="display:none;">查看结果</a>
+            <a class="btn btn-secondary" href="/config">返回配置页面</a>
+            <a class="btn btn-secondary" href="/">返回首页</a>
+        </div>
+    </div>
+</div>
+<script>
+const TASK_ID = "__TASK_ID__";
+const STEP_NAMES = ['准备数据','WPS处理','WRF运行','下载结果','生成可视化','完成'];
+const STEP_ICONS = ['准备','WPS','WRF','下载','生成','完成'];
+let task = null;
+let es = null;
+let finalAlertShown = false;
+
+function statusLabel(status) {
+    return {pending:'等待中',running:'运行中',password:'等待密码',done:'已完成',error:'失败',cancelled:'已取消'}[status] || status;
+}
+function normalizedStatus(t) {
+    if (t && t.needs_password && t.status !== 'done' && t.status !== 'error' && t.status !== 'cancelled') return 'password';
+    return t ? t.status : 'pending';
+}
+function renderTask(t) {
+    task = t;
+    const status = normalizedStatus(t);
+    document.getElementById('taskId').textContent = t.display_id || TASK_ID;
+    const badge = document.getElementById('taskStatus');
+    badge.textContent = statusLabel(status);
+    badge.className = 'badge ' + (t.status || '');
+    document.getElementById('passwordBox').classList.toggle('active', !!t.needs_password && t.status !== 'cancelled');
+    document.getElementById('cancelBtn').style.display = ['pending','running','password'].includes(status) ? 'inline-block' : 'none';
+    const resultBtn = document.getElementById('resultBtn');
+    if (t.status === 'done' && t.viz_url) {
+        const vizId = t.viz_url.split('/').pop();
+        resultBtn.href = '/?viz=' + encodeURIComponent(vizId);
+        resultBtn.style.display = 'inline-block';
+    } else {
+        resultBtn.style.display = 'none';
+    }
+    renderSteps(t);
+    renderLogs(t.logs || []);
+    renderParams(t.params_summary || {});
+    if (['done','error','cancelled'].includes(t.status)) {
+        if (es) es.close();
+        showFinalAlert(t);
     }
 }
-
-// 页面加载：加载历史 + 恢复活跃任务状态
-// 使用 pageshow（而非 DOMContentLoaded）以兼容浏览器 bfcache 返回
-window.addEventListener('pageshow', function(event) {
-    loadHistory();
-
-    const savedTaskId = sessionStorage.getItem('activeTaskId');
-    if (savedTaskId) {
-        currentTaskId = savedTaskId;
-        document.getElementById('statusPanel').classList.add('active');
-        document.getElementById('taskId').textContent = '任务: ' + savedTaskId;
-        // isRestore=true：仅在 event.persisted（bfcache 恢复）时跳过自动跳转
-        startPolling(savedTaskId, event.persisted);
+function renderParams(summary) {
+    const box = document.getElementById('paramSummary');
+    if (!summary || !Object.keys(summary).length) { box.textContent = '暂无参数'; return; }
+    const domains = (summary.domains || []).map(d => `<span class="domain-pill">${d.id}: dx=${d.dx}m, ${d.e_we}×${d.e_sn}</span>`).join('');
+    box.innerHTML = `
+        <div class="param-row"><span>数据源</span><strong>${summary.data_source || '-'}</strong></div>
+        <div class="param-row"><span>时间</span><strong>${summary.time_range || '-'}</strong></div>
+        <div class="param-row"><span>中心点</span><strong>${summary.center || '-'}</strong></div>
+        <div class="param-row"><span>嵌套层</span><strong>${summary.max_dom || '-'}</strong></div>
+        <div>${domains}</div>
+        <div class="param-row"><span>物理方案</span><strong>MP ${summary.physics?.mp ?? '-'} / CU ${summary.physics?.cu ?? '-'}</strong></div>
+    `;
+}
+function renderSteps(t) {
+    const current = t.current_step || 0;
+    const html = STEP_NAMES.map((name, i) => {
+        let cls = '';
+        if (i < current || t.status === 'done') cls = 'done';
+        if (i === current && ['pending','running','password'].includes(normalizedStatus(t))) cls = 'active';
+        if (t.status === 'error' && i === current) cls = 'error';
+        if (t.status === 'cancelled' && i === current) cls = 'error';
+        const state = cls === 'done' ? '已完成' : cls === 'active' ? '进行中' : cls === 'error' ? '异常' : '等待中';
+        return `<li class="${cls}"><span class="step-icon">${i+1}</span><div class="step-label"><div class="step-title">${name}</div><div class="step-state">${state}</div></div></li>`;
+    }).join('');
+    document.getElementById('steps').innerHTML = html;
+}
+function renderLogs(logs) {
+    const term = document.getElementById('terminal');
+    if (!logs.length) { term.textContent = '暂无日志'; return; }
+    term.innerHTML = logs.map(l => {
+        let cls = 'log-line';
+        const text = String(l.text || '').replace(/</g, '&lt;');
+        if (text.startsWith('[错误') || text.startsWith('[ERROR')) cls += ' log-err';
+        else if (text.startsWith('[成功') || text.startsWith('[系统]')) cls += ' log-ok';
+        else if (text.startsWith('[轮询') || text.startsWith('[下载')) cls += ' log-warn';
+        return `<div class="${cls}"><span class="log-time">${l.time || ''}</span>${text}</div>`;
+    }).join('');
+    term.scrollTop = term.scrollHeight;
+}
+function showFinalAlert(t) {
+    if (finalAlertShown) return;
+    finalAlertShown = true;
+    const modal = document.getElementById('finalModal');
+    const title = document.getElementById('finalTitle');
+    const message = document.getElementById('finalMessage');
+    const resultBtn = document.getElementById('finalResultBtn');
+    resultBtn.style.display = 'none';
+    if (t.status === 'done') {
+        title.textContent = '任务已完成';
+        message.textContent = '可视化结果已生成，可以查看结果或返回首页。';
+        if (t.viz_url) {
+            const vizId = t.viz_url.split('/').pop();
+            resultBtn.href = '/?viz=' + encodeURIComponent(vizId);
+            resultBtn.style.display = 'inline-block';
+        }
+    } else if (t.status === 'cancelled') {
+        title.textContent = '任务已取消';
+        message.textContent = '当前任务已停止，可以返回首页。';
+    } else {
+        title.textContent = '任务失败';
+        const logs = t.logs || [];
+        const recentErr = logs.map(l=>String(l.text||'')).filter(x=>x.includes('错误') || x.includes('ERROR') || x.includes('failed') || x.includes('失败')).slice(-1)[0];
+        message.textContent = t.error || t.remote_error_summary || recentErr || '任务执行失败，请查看运行日志。';
+    }
+    modal.classList.add('active');
+}
+async function fetchTask() {
+    const r = await fetch('/api/tasks/' + TASK_ID);
+    if (!r.ok) throw new Error('任务不存在');
+    renderTask(await r.json());
+}
+function startStream() {
+    es = new EventSource('/stream/' + TASK_ID);
+    es.onmessage = event => {
+        const data = JSON.parse(event.data);
+        renderTask(Object.assign({}, task || {}, data, {id: TASK_ID}));
+    };
+    es.onerror = () => {
+        if (es) es.close();
+        setTimeout(() => { if (!task || !['done','error','cancelled'].includes(task.status)) { fetchTask().catch(()=>{}); startStream(); } }, 3000);
+    };
+}
+async function submitPassword() {
+    const password = document.getElementById('hpcPassword').value;
+    if (!password) { alert('请输入密码'); return; }
+    const r = await fetch('/password', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({task_id:TASK_ID, password})});
+    if (!r.ok) { alert('密码提交失败'); return; }
+    document.getElementById('hpcPassword').value = '';
+    await fetchTask();
+}
+async function cancelTask() {
+    if (!confirm('确定要结束此任务吗？')) return;
+    await fetch('/cancel/' + TASK_ID, {method:'POST'});
+    renderTask(Object.assign({}, task || {}, {id:TASK_ID, status:'cancelled'}));
+}
+window.addEventListener('DOMContentLoaded', async () => {
+    try {
+        await fetchTask();
+        if (!['done','error','cancelled'].includes(task.status)) startStream();
+    } catch(e) {
+        document.getElementById('taskStatus').textContent = '任务不存在';
+        document.getElementById('steps').innerHTML = '<li class="error"><span class="step-icon">错误</span><div class="step-label">任务不存在或服务已重启</div></li>';
+        document.getElementById('cancelBtn').style.display = 'none';
     }
 });
 </script>
 </body>
-</html>"""
+</html>
+"""
 
 
 # === 工具函数 ===
@@ -1187,7 +1650,227 @@ def params_equal(a, b, keys=None):
     return all(a.get(k) == b.get(k) for k in keys)
 
 
-def run_viz_export(viz_dir_name, start_dt=None, end_dt=None, wrfout_dir=None, ref_lat=None, ref_lon=None):
+VIZ_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def resolve_viz_dir(viz_id):
+    """校验并解析 outdata/viz 下的单层可视化目录。"""
+    if not viz_id or not VIZ_ID_RE.fullmatch(viz_id):
+        return None
+    base = (OUTPUT_DIR / "viz").resolve()
+    target = (OUTPUT_DIR / "viz" / viz_id).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError:
+        return None
+    return OUTPUT_DIR / "viz" / viz_id
+
+
+def task_public_snapshot(task_id, task):
+    """返回不含密码的任务状态快照。"""
+    params = task.get("params") or {}
+    safe_params = {
+        key: params.get(key)
+        for key in [
+            "start_year", "start_month", "start_day", "start_hour",
+            "end_year", "end_month", "end_day", "end_hour",
+            "ref_lat", "ref_lon", "data_source", "max_dom",
+        ]
+        if key in params
+    }
+    status = task.get("status", "pending")
+    public_status = "password" if task.get("needs_password") and status not in {"done", "error", "cancelled"} else status
+    return {
+        "id": task_id,
+        "display_id": task.get("display_id") or task_id,
+        "status": public_status,
+        "raw_status": status,
+        "stage": task.get("stage", ""),
+        "remote_stage": task.get("remote_stage", ""),
+        "stage_status": task.get("stage_status", {}),
+        "remote_error_summary": task.get("remote_error_summary", ""),
+        "upload_method": task.get("upload_method", ""),
+        "current_step": task.get("current_step", 0),
+        "needs_password": bool(task.get("needs_password")),
+        "log": task.get("log", ""),
+        "logs": task.get("logs", []),
+        "viz_url": task.get("viz_url", ""),
+        "error": task.get("error"),
+        "params": safe_params,
+        "params_summary": task.get("params_summary") or task_params_summary(params),
+    }
+
+
+def task_domain_levels(params):
+    max_dom = int(params.get("max_dom", 1) or 1)
+    return [f"d0{i}" for i in range(1, max_dom + 1)]
+
+
+def domain_signature(params):
+    parts = []
+    for i in range(1, int(params.get("max_dom", 1) or 1) + 1):
+        dx = int(params.get(f"dx_d0{i}", 0) or 0)
+        if dx >= 1000 and dx % 1000 == 0:
+            dx_label = f"{dx // 1000}km"
+        elif dx:
+            dx_label = f"{dx}m"
+        else:
+            dx_label = "na"
+        parts.append(f"d0{i}-{dx_label}")
+    return "_".join(parts)
+
+
+def task_display_id(params):
+    source = str(params.get("data_source", "era5")).lower()
+    start = f"{params['start_year']}{params['start_month']:02d}{params['start_day']:02d}{params.get('start_hour', 0):02d}"
+    end = f"{params['end_year']}{params['end_month']:02d}{params['end_day']:02d}{params.get('end_hour', 0):02d}"
+    lat = f"{float(params['ref_lat']):.3f}".rstrip("0").rstrip(".")
+    lon = f"{float(params['ref_lon']):.3f}".rstrip("0").rstrip(".")
+    dom = int(params.get("max_dom", 1) or 1)
+    base = f"{source}_{start}-{end}_lat{lat}_lon{lon}_dom{dom}_{domain_signature(params)}"
+    digest = hashlib.md5(json.dumps(params, sort_keys=True, ensure_ascii=True).encode()).hexdigest()[:6]
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", base)
+    return f"{safe}_{digest}"
+
+
+def task_params_summary(params):
+    domains = []
+    for i in range(1, int(params.get("max_dom", 1) or 1) + 1):
+        domains.append({
+            "id": f"D0{i}",
+            "dx": int(params.get(f"dx_d0{i}", 0) or 0),
+            "dy": int(params.get(f"dy_d0{i}", 0) or 0),
+            "e_we": int(params.get(f"e_we_d0{i}", 0) or 0),
+            "e_sn": int(params.get(f"e_sn_d0{i}", 0) or 0),
+            "i_parent_start": int(params.get(f"i_parent_start_d0{i}", 1 if i == 1 else 0) or 0),
+            "j_parent_start": int(params.get(f"j_parent_start_d0{i}", 1 if i == 1 else 0) or 0),
+        })
+    return {
+        "data_source": params.get("data_source", "era5").upper(),
+        "time_range": (
+            f"{params['start_year']}-{params['start_month']:02d}-{params['start_day']:02d} {params.get('start_hour', 0):02d}:00"
+            f" ~ {params['end_year']}-{params['end_month']:02d}-{params['end_day']:02d} {params.get('end_hour', 0):02d}:00"
+        ),
+        "center": f"{float(params['ref_lat']):.3f}, {float(params['ref_lon']):.3f}",
+        "max_dom": int(params.get("max_dom", 1) or 1),
+        "domains": domains,
+        "physics": {
+            "mp": params.get("mp_physics"),
+            "cu": params.get("cu_physics"),
+            "pbl": params.get("bl_pbl_physics"),
+            "surface": params.get("sf_surface_physics"),
+        },
+    }
+
+
+def build_task_config(task_id, params):
+    domains = []
+    for i in range(1, int(params.get("max_dom", 1) or 1) + 1):
+        parent_id = 1 if i == 1 else i - 1
+        if i == 1:
+            parent_grid_ratio = 1
+        else:
+            parent_dx = int(params.get(f"dx_d0{i-1}", 0) or 0)
+            child_dx = int(params.get(f"dx_d0{i}", 0) or 0)
+            parent_grid_ratio = int(params.get(f"grid_ratio_d0{i}", 0) or ((parent_dx // child_dx) if child_dx else 1))
+        domains.append({
+            "id": f"d0{i}",
+            "dx": int(params.get(f"dx_d0{i}", 0) or 0),
+            "dy": int(params.get(f"dy_d0{i}", 0) or 0),
+            "e_we": int(params.get(f"e_we_d0{i}", 0) or 0),
+            "e_sn": int(params.get(f"e_sn_d0{i}", 0) or 0),
+            "i_parent_start": int(params.get(f"i_parent_start_d0{i}", 1 if i == 1 else 6) or (1 if i == 1 else 6)),
+            "j_parent_start": int(params.get(f"j_parent_start_d0{i}", 1 if i == 1 else 6) or (1 if i == 1 else 6)),
+            "parent_id": parent_id,
+            "parent_grid_ratio": parent_grid_ratio,
+        })
+    return {
+        "task_id": task_id,
+        "display_id": wrfout_tag(params),
+        "data_source": params.get("data_source", "era5"),
+        "time_range": {
+            "start_year": params["start_year"],
+            "start_month": params["start_month"],
+            "start_day": params["start_day"],
+            "start_hour": params["start_hour"],
+            "end_year": params["end_year"],
+            "end_month": params["end_month"],
+            "end_day": params["end_day"],
+            "end_hour": params["end_hour"],
+        },
+        "center": {
+            "lat": float(params["ref_lat"]),
+            "lon": float(params["ref_lon"]),
+        },
+        "max_dom": int(params.get("max_dom", 1) or 1),
+        "domains": domains,
+        "physics": {
+            "num_metgrid_levels": int(params.get("num_metgrid_levels", 38) or 38),
+            "mp_physics": int(params.get("mp_physics", 8) or 8),
+            "cu_physics": int(params.get("cu_physics", 0) or 0),
+            "ra_lw_physics": int(params.get("ra_lw_physics", 4) or 4),
+            "ra_sw_physics": int(params.get("ra_sw_physics", 4) or 4),
+            "bl_pbl_physics": int(params.get("bl_pbl_physics", 1) or 1),
+            "sf_sfclay_physics": int(params.get("sf_sfclay_physics", 1) or 1),
+            "sf_surface_physics": int(params.get("sf_surface_physics", 2) or 2),
+            "sf_urban_physics": int(params.get("sf_urban_physics", 0) or 0),
+            "num_soil_layers": int(params.get("num_soil_layers", 4) or 4),
+            "num_land_cat": int(params.get("num_land_cat", 21) or 21),
+            "radt": int(params.get("radt", 5) or 5),
+        },
+        "gfs_cache": {
+            "mode": "global_cycle_fhour",
+        },
+        "output": {
+            "task_tag": wrfout_tag(params),
+        },
+    }
+
+
+def normalize_nested_grid_count(value, ratio):
+    value = max(10, int(value or 10))
+    ratio = max(1, int(ratio or 1))
+    if ratio <= 1:
+        return value
+    lower = max(10, ((value - 1) // ratio) * ratio + 1)
+    upper = max(10, (((value - 1) + ratio - 1) // ratio) * ratio + 1)
+    return lower if (value - lower) <= (upper - value) else upper
+
+
+def _filter_wrfout_files(wrfout_dir, domain_id, start_dt=None, end_dt=None):
+    filtered = []
+    root = Path(wrfout_dir)
+    candidates = list(root.glob(f"wrfout_{domain_id}_*")) + list((root / domain_id).glob(f"wrfout_{domain_id}_*"))
+    for f in sorted(candidates):
+        try:
+            ts = datetime.strptime(f.name[11:], "%Y-%m-%d_%H:%M:%S")
+            if start_dt and end_dt and not (start_dt <= ts <= end_dt):
+                continue
+        except (ValueError, IndexError):
+            pass
+        filtered.append(str(f))
+    return filtered
+
+
+def _read_json(path):
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def _domain_bounds(polygons):
+    pts = []
+    for g in polygons:
+        pts.extend(g.get("points", []))
+    if not pts:
+        return []
+    min_lon = min(p[0] for p in pts)
+    max_lon = max(p[0] for p in pts)
+    min_lat = min(p[1] for p in pts)
+    max_lat = max(p[1] for p in pts)
+    return [[min_lon, min_lat], [max_lon, min_lat], [max_lon, max_lat], [min_lon, max_lat]]
+
+
+def run_viz_export(viz_dir_name, start_dt=None, end_dt=None, wrfout_dir=None, ref_lat=None, ref_lon=None, params=None):
     """运行 wrfbaidumap.py 导出可视化数据为 JSON。
     可指定 start_dt / end_dt (datetime) 来只处理时间范围内的文件。
     wrfout_dir — 指定 wrfout 数据目录，默认为 WRFOUT_DIR。
@@ -1199,27 +1882,88 @@ def run_viz_export(viz_dir_name, start_dt=None, end_dt=None, wrfout_dir=None, re
 
     viz_dir = OUTPUT_DIR / "viz" / viz_dir_name
     os.makedirs(viz_dir, exist_ok=True)
-    visualizer = WRFVisualizer()
+    if params and int(params.get("max_dom", 1) or 1) > 1:
+        domains_meta = []
+        default_domain = f"d0{int(params.get('max_dom', 1)):d}"
+        exported_any = False
+        for domain_id in task_domain_levels(params):
+            files = _filter_wrfout_files(wrfout_dir, domain_id, start_dt, end_dt)
+            if not files:
+                continue
+            visualizer = WRFVisualizer()
+            if not visualizer.process_multiple_files(files):
+                continue
+            domain_dir = viz_dir / domain_id
+            result = visualizer.export_viz_data(str(domain_dir))
+            if not result:
+                continue
+            meta = _read_json(domain_dir / "meta.json")
+            polygons = _read_json(domain_dir / "polygons.json")
+            domains_meta.append({
+                "id": domain_id,
+                "label": domain_id.upper(),
+                "grid_count": len(polygons),
+                "num_times": meta.get("num_times", 0),
+                "center": meta.get("center", []),
+                "bounds": _domain_bounds(polygons),
+            })
+            exported_any = True
 
-    if start_dt and end_dt:
-        filtered = []
-        for f in sorted(Path(wrfout_dir).glob("wrfout_d02_*")):
-            try:
-                # 文件名: wrfout_d02_YYYY-MM-DD_HH:MM:SS
-                ts = datetime.strptime(f.name[11:], "%Y-%m-%d_%H:%M:%S")
-                if start_dt <= ts <= end_dt:
-                    filtered.append(str(f))
-            except (ValueError, IndexError):
-                filtered.append(str(f))
-        if not visualizer.process_multiple_files(filtered):
+        if not exported_any:
             raise RuntimeError("WRF 数据处理失败")
+
+        if not any(d["id"] == default_domain for d in domains_meta):
+            default_domain = domains_meta[-1]["id"]
+
+        default_dir = viz_dir / default_domain
+        for name in ["polygons.json", "variables.json"]:
+            shutil.copyfile(default_dir / name, viz_dir / name)
+        meta = _read_json(default_dir / "meta.json")
+        meta["domains"] = domains_meta
+        meta["available_domains"] = [d["id"] for d in domains_meta]
+        meta["default_domain"] = default_domain
+        meta["file_name"] = viz_dir_name
+        meta["data_source"] = (params or {}).get("data_source", "")
+        meta["max_dom"] = (params or {}).get("max_dom", len(domains_meta))
+        with open(viz_dir / "meta.json", "w") as f:
+            json.dump(meta, f, ensure_ascii=False)
     else:
-        if not visualizer.process_multiple_files(str(wrfout_dir)):
+        visualizer = WRFVisualizer()
+        domain_id = "d01"
+        files = _filter_wrfout_files(wrfout_dir, domain_id, start_dt, end_dt)
+        if not files:
+            files = _filter_wrfout_files(wrfout_dir, "d02", start_dt, end_dt)
+            domain_id = "d02"
+        if files:
+            ok = visualizer.process_multiple_files(files)
+        else:
+            ok = visualizer.process_multiple_files(str(wrfout_dir))
+        if not ok:
             raise RuntimeError("WRF 数据处理失败")
 
-    result = visualizer.export_viz_data(str(viz_dir))
-    if not result:
-        raise RuntimeError("可视化数据导出失败")
+        result = visualizer.export_viz_data(str(viz_dir))
+        if not result:
+            raise RuntimeError("可视化数据导出失败")
+        try:
+            meta_path = viz_dir / "meta.json"
+            meta = _read_json(meta_path)
+            polygons = _read_json(viz_dir / "polygons.json")
+            meta.setdefault("domains", [{
+                "id": domain_id,
+                "label": domain_id.upper(),
+                "grid_count": len(polygons),
+                "num_times": meta.get("num_times", 0),
+                "center": meta.get("center", []),
+                "bounds": _domain_bounds(polygons),
+            }])
+            meta.setdefault("available_domains", [domain_id])
+            meta.setdefault("default_domain", domain_id)
+            meta.setdefault("data_source", (params or {}).get("data_source", ""))
+            meta.setdefault("max_dom", (params or {}).get("max_dom", 1))
+            with open(meta_path, "w") as f:
+                json.dump(meta, f, ensure_ascii=False)
+        except Exception:
+            pass
 
     # 保存原始参数到 params.json（供历史 API 还原）
     try:
@@ -1228,6 +1972,9 @@ def run_viz_export(viz_dir_name, start_dt=None, end_dt=None, wrfout_dir=None, re
             "ref_lon": ref_lon,
             "start": start_dt.strftime("%Y%m%d%H") if start_dt else "",
             "end": end_dt.strftime("%Y%m%d%H") if end_dt else "",
+            "display_id": viz_dir_name,
+            "data_source": (params or {}).get("data_source", ""),
+            "max_dom": (params or {}).get("max_dom", ""),
         }
         with open(viz_dir / "params.json", "w") as fh:
             json.dump(params, fh)
@@ -1251,10 +1998,8 @@ def find_viz_for_params(params):
 
 
 def wrfout_tag(params):
-    """根据参数生成 wrfout 子目录名（日期+经纬度）"""
-    return f"{params['start_year']}{params['start_month']:02d}{params['start_day']:02d}" \
-           f"_{params['end_year']}{params['end_month']:02d}{params['end_day']:02d}" \
-           f"_lat{params['ref_lat']}_lon{params['ref_lon']}"
+    """根据参数生成可读且可区分的任务/结果目录名。"""
+    return task_display_id(params)
 
 
 def wrfout_dir_for_params(params):
@@ -1273,10 +2018,11 @@ def local_wrfout_covers(params):
     end = datetime(params["end_year"], params["end_month"],
                    params["end_day"], params["end_hour"])
     step = timedelta(hours=1)
+    target_domain = f"d0{int(params.get('max_dom', 2) or 2)}"
     expected = []
     cur = start
     while cur <= end:
-        expected.append(f"wrfout_d02_{cur.strftime('%Y-%m-%d_%H:%M:%S')}")
+        expected.append(f"wrfout_{target_domain}_{cur.strftime('%Y-%m-%d_%H:%M:%S')}")
         cur += step
 
     if not expected:
@@ -1367,7 +2113,8 @@ def find_local_coverage(params):
             if dir_start <= request_start and dir_end >= request_end:
                 if abs(dir_lat - request_lat) <= 0.05 and abs(dir_lon - request_lon) <= 0.05:
                     # 进一步验证实际文件的时间范围
-                    wrfout_files = sorted(d.glob("wrfout_d02_*"))
+                    target_domain = f"d0{int(params.get('max_dom', 2) or 2)}"
+                    wrfout_files = sorted(d.glob(f"wrfout_{target_domain}_*"))
                     if wrfout_files:
                         first_ts = _parse_wrfout_time(wrfout_files[0].name)
                         last_ts = _parse_wrfout_time(wrfout_files[-1].name)
@@ -1567,7 +2314,7 @@ class HpcSession:
     # --- 文件传输 ---
 
     def put_file(self, local_path, remote_path):
-        """上传本地文件到超算（base64 编码 + heredoc 分块传输）。
+        """上传本地文件到超算（默认 base64 小块传输）。
 
         Returns:
             {"returncode": 0} 成功，{"returncode": 1, "stderr": msg} 失败。
@@ -1575,16 +2322,22 @@ class HpcSession:
         local_path = Path(local_path)
         fname = local_path.name
         fsize = local_path.stat().st_size
-
         with open(local_path, "rb") as fh:
-            encoded = b64.b64encode(fh.read()).decode("ascii")
+            data = fh.read()
+        expected_sha256 = hashlib.sha256(data).hexdigest()
 
         self._log(f"  ↑ 上传 {fname} → {self.HOST}:{remote_path} ({fsize} bytes)")
 
         if not self.is_alive:
             self._reconnect()
 
-        return self._send_base64(encoded, remote_path, fname)
+        prep = self._prepare_remote_file(remote_path)
+        if prep["returncode"] != 0:
+            return prep
+
+        self._log("  · 上传方式: base64")
+        encoded = b64.b64encode(data).decode("ascii")
+        return self._send_base64(encoded, remote_path, fname, fsize, expected_sha256)
 
     def put_text_as_file(self, content, remote_path):
         """将 Python 字符串直接创建为超算上的文件（base64 编码）。
@@ -1592,7 +2345,6 @@ class HpcSession:
         Returns:
             {"returncode": 0} 成功，{"returncode": 1, "stderr": msg} 失败。
         """
-        encoded = b64.b64encode(content.encode()).decode()
         fname = Path(remote_path).name
 
         self._log(f"  ↑ 创建文件 → {self.HOST}:{remote_path} ({len(content)} chars)")
@@ -1600,7 +2352,16 @@ class HpcSession:
         if not self.is_alive:
             self._reconnect()
 
-        return self._send_base64(encoded, remote_path, fname)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as fh:
+            fh.write(content)
+            temp_path = Path(fh.name)
+        try:
+            return self.put_file(temp_path, remote_path)
+        finally:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
 
     def get_file(self, remote_path, local_path):
         """从超算下载文件到本地（base64 解码）。
@@ -1660,54 +2421,159 @@ class HpcSession:
 
     # --- 内部方法 ---
 
-    def _send_base64(self, encoded, remote_path, fname):
-        """通过 heredoc 分块发送 base64 内容并在远端解码为文件。"""
-        chunk_size = 128 * 1024
+    def _prepare_remote_file(self, remote_path):
+        remote_parent = str(Path(remote_path).parent)
+        try:
+            result = self.execute(
+                f"mkdir -p {remote_parent} && test -w {remote_parent}",
+                timeout=30,
+                check_exit_code=True,
+            )
+            return result
+        except HpcError as e:
+            self._log(f"  ✗ 远端目录不可写: {remote_parent}")
+            return {"returncode": 1, "stderr": str(e)}
+
+    def _quote_remote_path(self, path):
+        path = str(path)
+        if path.startswith("~/"):
+            return "~/" + shlex.quote(path[2:])
+        return shlex.quote(path)
+
+    def _verify_remote_file(self, remote_path, fname, expected_size, expected_sha256):
+        quoted = self._quote_remote_path(remote_path)
+        result = self.execute(f"wc -c < {quoted}; sha256sum {quoted}", timeout=30)
+        if result.get("returncode") != 0:
+            return {"returncode": 1, "stderr": "远端文件校验命令失败"}
+        raw = (result.get("stdout") or "").strip()
+        size_match = re.search(r"(\d+)", raw)
+        sha_match = re.search(r"\b([0-9a-fA-F]{64})\b", raw)
+        remote_size = int(size_match.group(1)) if size_match else None
+        remote_sha256 = sha_match.group(1).lower() if sha_match else ""
+        if remote_size != int(expected_size):
+            self._log(f"  ✗ 文件大小不一致: local={expected_size}, remote={remote_size}")
+            return {
+                "returncode": 1,
+                "stderr": "文件大小不一致",
+                "remote_size": remote_size,
+                "remote_sha256": remote_sha256,
+            }
+        if remote_sha256 != expected_sha256:
+            self._log(f"  ✗ SHA256 不一致: local={expected_sha256}, remote={remote_sha256 or '?'}")
+            return {
+                "returncode": 1,
+                "stderr": "SHA256 不一致",
+                "remote_size": remote_size,
+                "remote_sha256": remote_sha256,
+            }
+        self._log(f"  ✓ {fname} 校验通过 (远程 {remote_size} bytes, sha256 {remote_sha256[:12]})")
+        return {
+            "returncode": 0,
+            "stderr": "",
+            "remote_size": remote_size,
+            "remote_sha256": remote_sha256,
+        }
+
+    def _send_scp(self, local_path, remote_path, fname):
+        """使用独立 scp 进程上传。失败时不抛出，交给 base64 兜底。"""
+        cmd = [
+            "scp",
+            "-O",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "HostKeyAlgorithms=+ssh-rsa",
+            str(local_path),
+            f"{self.HOST}:{remote_path}",
+        ]
+        child = pexpect.spawn(
+            cmd[0], cmd[1:],
+            timeout=90, encoding="utf-8", codec_errors="replace",
+        )
+        output = []
+        try:
+            while True:
+                idx = child.expect_exact(
+                    [self.PWD_PROMPT, "password:", "Password:", "yes/no", pexpect.EOF, pexpect.TIMEOUT],
+                    timeout=90,
+                )
+                output.append(child.before or "")
+                if idx in (0, 1, 2):
+                    child.sendline(self._password)
+                elif idx == 3:
+                    child.sendline("yes")
+                elif idx == 4:
+                    break
+                else:
+                    child.close(force=True)
+                    self._log(f"  ✗ SCP 上传超时: {fname}")
+                    return {"returncode": 1, "stderr": "SCP 上传超时"}
+            child.close()
+            if child.exitstatus == 0:
+                self._log(f"  ✓ {fname} 传输完成 (scp)")
+                return {"returncode": 0, "stderr": "", "method": "scp"}
+            stderr = "".join(output).strip() or f"scp exit {child.exitstatus}"
+            self._log(f"  ✗ SCP 上传失败: {fname}")
+            return {"returncode": 1, "stderr": stderr}
+        except pexpect.ExceptionPexpect as e:
+            child.close(force=True)
+            self._log(f"  ✗ SCP 上传异常: {fname}")
+            return {"returncode": 1, "stderr": str(e)}
+
+    def _send_base64(self, encoded, remote_path, fname, expected_size=None, expected_sha256=None):
+        """逐块追加 base64 内容并在远端解码为文件。"""
+        chunk_size = 1024
         chunks = [
             encoded[i : i + chunk_size]
             for i in range(0, len(encoded), chunk_size)
         ]
-        marker = "___PUT_DONE_%s___" % uuid.uuid4().hex[:8]
+        remote_b64 = f"{remote_path}.b64"
+        remote_tmp = f"{remote_path}.tmp"
+        q_remote = self._quote_remote_path(remote_path)
+        q_b64 = self._quote_remote_path(remote_b64)
+        q_tmp = self._quote_remote_path(remote_tmp)
 
         try:
-            self._child.sendline(
-                f"rm -f {remote_path} {remote_path}.b64; echo ___READY___"
-            )
-            self._child.expect_exact(
-                ["___READY___", pexpect.EOF, pexpect.TIMEOUT], timeout=10
-            )
+            prep_marker = "___PUT_READY_%s___" % uuid.uuid4().hex[:8]
+            self._child.sendline(f"rm -f {q_b64} {q_tmp}; : > {q_b64}; echo {prep_marker}")
+            idx = self._child.expect_exact([prep_marker, pexpect.EOF, pexpect.TIMEOUT], timeout=30)
+            if idx != 0:
+                self._log(f"  ✗ 上传准备失败: {fname}")
+                return {"returncode": 1, "stderr": "上传准备失败"}
+            try:
+                self._wait_prompt(timeout=10)
+            except pexpect.TIMEOUT:
+                pass
 
             for i, chunk in enumerate(chunks):
-                self._child.sendline(
-                    f"cat >> {remote_path}.b64 << 'B64EOF'\n{chunk}\nB64EOF"
-                )
-                self._child.expect_exact(self.SHELL_PROMPTS, timeout=30)
-                if i == 0 or i == len(chunks) - 1 or len(chunks) <= 3:
+                chunk_marker = "___CHUNK_%s___" % uuid.uuid4().hex[:8]
+                self._child.sendline(f"printf %s {shlex.quote(chunk)} >> {q_b64}; echo {chunk_marker}")
+                idx = self._child.expect_exact([chunk_marker, pexpect.EOF, pexpect.TIMEOUT], timeout=20)
+                if idx != 0:
+                    self._restore_echo()
+                    self._log(f"  ✗ chunk {i + 1}/{len(chunks)} 写入失败")
+                    return {"returncode": 1, "stderr": f"chunk {i + 1} 写入失败"}
+                try:
+                    self._wait_prompt(timeout=5)
+                except pexpect.TIMEOUT:
+                    pass
+                if i == 0 or i == len(chunks) - 1 or (i + 1) % 5 == 0:
                     self._log(f"    chunk {i + 1}/{len(chunks)}")
 
-            self._child.sendline(
-                f"base64 -d {remote_path}.b64 > {remote_path} && rm {remote_path}.b64 && echo {marker}"
-            )
-            self._child.expect_exact(
-                [marker, pexpect.EOF, pexpect.TIMEOUT], timeout=60
-            )
+            decode = self.execute(f"base64 -d {q_b64} > {q_tmp}", timeout=120)
+            if decode.get("returncode") != 0:
+                self._log(f"  ✗ 远端解码失败: {fname}")
+                return {"returncode": 1, "stderr": "远端解码失败"}
 
-            # 消费 marker 后的残留提示符
-            self._wait_prompt(timeout=5)
+            verify = self._verify_remote_file(remote_tmp, fname, expected_size, expected_sha256)
+            if verify["returncode"] != 0:
+                self.execute(f"rm -f {q_b64} {q_tmp}", timeout=30)
+                return verify
 
-            # 验证文件大小（marker 边界，_wait_prompt 会混入提示符文本）
-            wc_marker = "___WC_%s___" % uuid.uuid4().hex[:8]
-            self._child.sendline(
-                f"stty -echo; wc -c < {remote_path}; echo {wc_marker}; stty echo"
-            )
-            self._child.expect_exact(
-                [wc_marker, pexpect.EOF, pexpect.TIMEOUT], timeout=15
-            )
-            raw = (self._child.before or "").strip()
-            m = re.search(r"(\d+)", raw)
-            remote_size = m.group(1) if m else "?"
-            self._log(f"  ✓ {fname} 传输完成 (远程 {remote_size} bytes)")
-            return {"returncode": 0, "stderr": ""}
+            move = self.execute(f"mv {q_tmp} {q_remote} && rm -f {q_b64}", timeout=30)
+            if move.get("returncode") != 0:
+                return {"returncode": 1, "stderr": "远端临时文件替换失败"}
+            verify["method"] = "base64"
+            self._log(f"  ✓ {fname} 传输完成 (base64)")
+            return verify
         except pexpect.TIMEOUT:
             self._log(f"  ✗ 上传超时: {fname}")
             return {"returncode": 1, "stderr": "上传超时"}
@@ -1790,12 +2656,12 @@ def _execute_task(task_id, params, password):
     is_default = params_equal(params, DEFAULT_PARAMS)
 
     if is_default and find_existing_viz():
-        _update_step(task, 1, "local")
+        _update_step(task, 0, "prepare")
         task["viz_url"] = "/visualize/default"
         _finish_task(task)
         return
 
-    _update_step(task, 1, "local")
+    _update_step(task, 0, "prepare")
 
     # 检查本地 wrfout 是否已覆盖请求的时间范围和区域
     covered, viz_name = local_wrfout_covers(params)
@@ -1804,11 +2670,11 @@ def _execute_task(task_id, params, password):
             task["viz_url"] = f"/visualize/{viz_name}"
             _finish_task(task)
             return
-        _update_step(task, 6, "viz")
+        _update_step(task, 4, "viz")
         start_dt, end_dt = params_to_dt_range(params)
         run_viz_export(viz_name, start_dt=start_dt, end_dt=end_dt,
                        wrfout_dir=wrfout_dir_for_params(params),
-                       ref_lat=params['ref_lat'], ref_lon=params['ref_lon'])
+                       ref_lat=params['ref_lat'], ref_lon=params['ref_lon'], params=params)
         # 删除 wrfout 结果文件（已生成 viz，不再需要原始数据）
         _delete_wrfout(wrfout_dir_for_params(params))
         task["viz_url"] = f"/visualize/{viz_name}"
@@ -1824,12 +2690,12 @@ def _execute_task(task_id, params, password):
         return
     elif cov_source == "wrfout":
         _append_log(task, f"[本地命中] 发现 wrfout {cov_name} 覆盖请求时间段，生成可视化...")
-        _update_step(task, 6, "viz")
+        _update_step(task, 4, "viz")
         start_dt, end_dt = params_to_dt_range(params)
         wrfout_d = WRFOUT_DIR / cov_name
         run_viz_export(cov_name, start_dt=start_dt, end_dt=end_dt,
                        wrfout_dir=str(wrfout_d),
-                       ref_lat=params['ref_lat'], ref_lon=params['ref_lon'])
+                       ref_lat=params['ref_lat'], ref_lon=params['ref_lon'], params=params)
         _delete_wrfout(wrfout_d)
         task["viz_url"] = f"/visualize/{cov_name}"
         _finish_task(task)
@@ -1837,13 +2703,13 @@ def _execute_task(task_id, params, password):
 
     # 需要超算，等待密码
     if not password:
-        _update_step(task, 2, "password", log="等待用户输入超算密码...")
+        _update_step(task, 0, "prepare", log="等待用户输入超算密码...")
         waited_for_pwd = 0
         for _ in range(300):  # 最多等 5 分钟
             time.sleep(1)
             waited_for_pwd += 1
             if waited_for_pwd % 10 == 0:  # 每 10 秒更新一次状态
-                _update_step(task, 2, "password",
+                _update_step(task, 0, "prepare",
                              log=f"等待密码中... ({waited_for_pwd // 60}分{waited_for_pwd % 60}秒)")
             with tasks_lock:
                 pwd = tasks[task_id].get("password")
@@ -1852,7 +2718,7 @@ def _execute_task(task_id, params, password):
                 break
         else:
             raise RuntimeError("等待超算密码超时（5分钟）")
-        _update_step(task, 2, "password", log="密码已接收，正在连接超算...")
+        _update_step(task, 0, "prepare", log="密码已接收，正在连接超算...")
         _append_log(task, "[系统] 密码已接收，正在连接超算 " + HPC_HOST + "...")
 
     # 创建日志回调并建立可复用的 SSH 会话
@@ -1860,28 +2726,42 @@ def _execute_task(task_id, params, password):
     hpc = HpcSession(password, log_callback=log_cb)
 
     try:
-        _update_step(task, 3, "transfer", log="正在连接超算 " + HPC_HOST + "...")
+        _update_step(task, 0, "prepare", log="正在连接超算 " + HPC_HOST + "...")
         _append_log(task, f"[系统] 连接超算 {HPC_HOST} 中...")
         hpc.connect()
 
         # 上传 wrf.sh
-        _update_step(task, 3, "transfer", log="传输 wrf.sh 到超算...")
+        _update_step(task, 0, "prepare", log="传输 wrf.sh 到超算...")
         _append_log(task, f"[系统] 传输 wrf.sh → {HPC_HOST}:{HPC_REMOTE_DIR}/")
         result = hpc.put_file(WRF_SH, f"{HPC_REMOTE_DIR}/wrf.sh")
         if result["returncode"] != 0:
             _append_log(task, f"[错误] 传输 wrf.sh 失败")
             raise RuntimeError(f"传输 wrf.sh 失败: {result['stderr'][-300:]}")
+        task["upload_method"] = result.get("method", "")
+        if result.get("remote_sha256"):
+            _append_log(task, f"[系统] wrf.sh 远端 SHA256: {result['remote_sha256']}")
+        _verify_remote_shell_script(hpc, task, f"{HPC_REMOTE_DIR}/wrf.sh", "wrf.sh")
         _append_log(task, "[成功] wrf.sh 传输完成")
-        _update_step(task, 3, "transfer", log="脚本传输完成")
+        _update_step(task, 0, "prepare", log="脚本传输完成")
 
         # 在超算上执行 wrf.sh（非交互模式）
-        _update_step(task, 4, "hpc_run", log="正在提交 WRF 模拟任务...")
-        tag = f"{params['start_year']}{params['start_month']:02d}{params['start_day']:02d}_{params['end_year']}{params['end_month']:02d}{params['end_day']:02d}_lat{params['ref_lat']}_lon{params['ref_lon']}"
+        _update_step(task, 1, "wps", log="正在提交 WRF 模拟任务...")
+        tag = wrfout_tag(params)
+        task_config = build_task_config(task_id, params)
+        config_path = f"{HPC_REMOTE_DIR}/task_config_{tag}.json"
+        config_json = json.dumps(task_config, ensure_ascii=False, indent=2)
+        _append_log(task, f"[系统] 上传任务配置 task_config.json")
+        cfg_result = hpc.put_text_as_file(config_json, config_path)
+        if cfg_result["returncode"] != 0:
+            _append_log(task, "[错误] 传输 task_config.json 失败")
+            raise RuntimeError(f"传输 task_config.json 失败: {cfg_result['stderr'][-300:]}")
 
         start_script = (
             f"#!/bin/bash\n"
             f"cd {HPC_REMOTE_DIR}\n"
             f"export WRF_NONINTERACTIVE=true\n"
+            f"export WRF_TASK_CONFIG={config_path}\n"
+            f"export WRF_TASK_TAG={tag}\n"
             f"export WRF_START_YEAR={params['start_year']}\n"
             f"export WRF_START_MONTH={params['start_month']:02d}\n"
             f"export WRF_START_DAY={params['start_day']:02d}\n"
@@ -1906,20 +2786,31 @@ def _execute_task(task_id, params, password):
             f"export WRF_NUM_LAND_CAT={params.get('num_land_cat', 21)}\n"
             f"export WRF_RADT={params.get('radt', 5)}\n"
             f"export WRF_MAX_DOM={params.get('max_dom', 2)}\n"
-            f"export WRF_DX={params.get('dx_d01', 9000)}\n"
-            f"export WRF_DX_D01={params.get('dx_d01', 9000)}\n"
-            f"export WRF_DX_D02={params.get('dx_d02', 3000)}\n"
-            f"export WRF_DY_D01={params.get('dy_d01', 9000)}\n"
-            f"export WRF_DY_D02={params.get('dy_d02', 3000)}\n"
-            f"export WRF_E_WE_D01={params.get('e_we_d01', 21)}\n"
-            f"export WRF_E_WE_D02={params.get('e_we_d02', 31)}\n"
-            f"export WRF_E_SN_D01={params.get('e_sn_d01', 19)}\n"
-            f"export WRF_E_SN_D02={params.get('e_sn_d02', 25)}\n"
-            f"export WRF_PARENT_GRID_RATIO={params.get('grid_ratio', 3)}\n"
-            f"export WRF_PARENT_TIME_STEP_RATIO={params.get('grid_ratio', 3)}\n"
-            f"export WRF_I_PARENT_START={params.get('i_parent_start', 6)}\n"
-            f"export WRF_J_PARENT_START={params.get('j_parent_start', 6)}\n"
-            f"bash wrf.sh </dev/null 2>&1 | tee wrf_run.log\n"
+            f"export WRF_DX={params.get('dx_d01', 27000)}\n"
+            # 逐层域名参数 (outside-in, D01 为最外层)
+            f"export WRF_DX_D01={params.get('dx_d01', 27000)}\n"
+            f"export WRF_DY_D01={params.get('dy_d01', 27000)}\n"
+            f"export WRF_E_WE_D01={params.get('e_we_d01', 100)}\n"
+            f"export WRF_E_SN_D01={params.get('e_sn_d01', 80)}\n"
+            f"export WRF_DX_D02={params.get('dx_d02', 9000)}\n"
+            f"export WRF_DY_D02={params.get('dy_d02', 9000)}\n"
+            f"export WRF_E_WE_D02={params.get('e_we_d02', 67)}\n"
+            f"export WRF_E_SN_D02={params.get('e_sn_d02', 49)}\n"
+            f"export WRF_DX_D03={params.get('dx_d03', 0)}\n"
+            f"export WRF_DY_D03={params.get('dy_d03', 0)}\n"
+            f"export WRF_E_WE_D03={params.get('e_we_d03', 0)}\n"
+            f"export WRF_E_SN_D03={params.get('e_sn_d03', 0)}\n"
+            f"export WRF_DX_D04={params.get('dx_d04', 0)}\n"
+            f"export WRF_DY_D04={params.get('dy_d04', 0)}\n"
+            f"export WRF_E_WE_D04={params.get('e_we_d04', 0)}\n"
+            f"export WRF_E_SN_D04={params.get('e_sn_d04', 0)}\n"
+            f"export WRF_I_PARENT_START_D02={params.get('i_parent_start_d02', params.get('i_parent_start', 6))}\n"
+            f"export WRF_J_PARENT_START_D02={params.get('j_parent_start_d02', params.get('j_parent_start', 6))}\n"
+            f"export WRF_I_PARENT_START_D03={params.get('i_parent_start_d03', 6)}\n"
+            f"export WRF_J_PARENT_START_D03={params.get('j_parent_start_d03', 6)}\n"
+            f"export WRF_I_PARENT_START_D04={params.get('i_parent_start_d04', 6)}\n"
+            f"export WRF_J_PARENT_START_D04={params.get('j_parent_start_d04', 6)}\n"
+            f"bash wrf.sh </dev/null 2>&1 | tee wrf_run_{tag}.log\n"
         )
 
         script_path = f"{HPC_REMOTE_DIR}/wrf_start_{tag}.sh"
@@ -1928,7 +2819,13 @@ def _execute_task(task_id, params, password):
         _append_log(task, f"[系统] 在超算上创建启动脚本并提交 WRF...")
         _append_log(task, f"[命令] bash wrf.sh (开始 {params['start_year']}-{params['start_month']:02d}-{params['start_day']:02d} ~ {params['end_year']}-{params['end_month']:02d}-{params['end_day']:02d})")
 
-        hpc.put_text_as_file(start_script, script_path)
+        start_result = hpc.put_text_as_file(start_script, script_path)
+        if start_result["returncode"] != 0:
+            _append_log(task, "[错误] 传输启动脚本失败")
+            raise RuntimeError(f"传输启动脚本失败: {start_result['stderr'][-300:]}")
+        if start_result.get("remote_sha256"):
+            _append_log(task, f"[系统] 启动脚本远端 SHA256: {start_result['remote_sha256']}")
+        _verify_remote_shell_script(hpc, task, script_path, Path(script_path).name)
 
         start_cmd = f"chmod +x {script_path} && nohup {script_path} > {log_path} 2>&1 & echo PID:$!"
         result = hpc.execute(start_cmd, timeout=60, check_exit_code=True)
@@ -1939,10 +2836,22 @@ def _execute_task(task_id, params, password):
             raise RuntimeError("WRF 启动失败：未能获取有效进程 PID")
         task["hpc_pid"] = pid
         _append_log(task, f"[成功] WRF 模拟已启动 (PID: {pid})")
-        _update_step(task, 4, "hpc_run", log=f"WRF 模拟已启动 (PID: {pid})，等待运行完成...")
+        _update_step(task, 2, "hpc_run", log=f"WRF 模拟已启动 (PID: {pid})，等待运行完成...")
 
         # 轮询等待完成（复用同一 SSH 会话）
         wrf_work_dir = f"{HPC_REMOTE_DIR}/WRF_{tag}/run"
+        wps_work_dir = f"{HPC_REMOTE_DIR}/WPS_{tag}"
+        domain_ids = [f"d0{i}" for i in range(1, int(params.get("max_dom", 1) or 1) + 1)]
+        remote_log_paths = [
+            ("阶段", f"{HPC_REMOTE_DIR}/stage_status_{tag}.jsonl"),
+            ("主流程", f"{HPC_REMOTE_DIR}/wrf_run_{tag}.log"),
+            ("geogrid", f"{wps_work_dir}/geogrid.log"),
+            ("ungrib", f"{wps_work_dir}/ungrib.log"),
+            ("metgrid", f"{wps_work_dir}/metgrid.log"),
+            ("real", f"{wrf_work_dir}/real.log"),
+            ("wrf", f"{wrf_work_dir}/wrf.log"),
+        ]
+        remote_seen = {}
         max_wait = 7200
         waited = 0
         _append_log(task, f"[系统] 轮询等待 WRF 完成 (最长 {max_wait//3600} 小时)...")
@@ -1951,13 +2860,23 @@ def _execute_task(task_id, params, password):
         while waited < max_wait:
             time.sleep(60)
             waited += 60
-            check_cmd = f"ls {wrf_work_dir}/wrfout_d02_* 2>/dev/null | wc -l"
+            _sync_remote_logs(hpc, task, remote_log_paths, remote_seen)
+            check_cmd = "; ".join(
+                f"printf '{dom}:'; ls {wrf_work_dir}/wrfout_{dom}_* 2>/dev/null | wc -l"
+                for dom in domain_ids
+            )
             result = hpc.execute(check_cmd, timeout=30)
-            count = result["stdout"].strip()
-            _append_log(task, f"[轮询] 已等待 {waited//60} 分钟, wrfout_d02 文件数: {count}/{expected_count}")
-            _update_step(task, 4, "hpc_run", log=f"已等待 {waited//60} 分钟, wrfout 文件数: {count}/{expected_count}")
-            if count and int(count) >= expected_count:
+            counts = {}
+            for line in result["stdout"].splitlines():
+                m = re.search(r"(d0[1-4]):\s*(\d+)", line.strip())
+                if m:
+                    counts[m.group(1)] = int(m.group(2))
+            count_text = ", ".join(f"{dom}:{counts.get(dom, 0)}/{expected_count}" for dom in domain_ids)
+            _append_log(task, f"[轮询] 已等待 {waited//60} 分钟, wrfout 文件数: {count_text}")
+            _update_step(task, 2, "hpc_run", log=f"已等待 {waited//60} 分钟, wrfout 文件数: {count_text}")
+            if counts and all(counts.get(dom, 0) >= expected_count for dom in domain_ids):
                 _append_log(task, f"[成功] WRF 运行完成")
+                _sync_remote_logs(hpc, task, remote_log_paths, remote_seen)
                 time.sleep(10)
                 break
 
@@ -1965,39 +2884,42 @@ def _execute_task(task_id, params, password):
             raise RuntimeError("WRF 运行超时（2小时）")
 
         # 下载 wrfout 文件（复用同一 SSH 会话），按日期+经纬度保存子目录
-        _update_step(task, 5, "download", log="正在获取文件列表...")
+        _update_step(task, 3, "download", log="正在获取文件列表...")
         _append_log(task, f"[系统] 获取 wrfout 文件列表...")
         local_out_dir = wrfout_dir_for_params(params)
         os.makedirs(local_out_dir, exist_ok=True)
         _append_log(task, f"[系统] 保存到: {local_out_dir}")
 
-        download_cmd = f"ls {wrf_work_dir}/wrfout_d02_*"
+        download_cmd = f"ls {wrf_work_dir}/wrfout_d0*_*"
         result = hpc.execute(download_cmd, timeout=30)
         remote_files = [f.strip() for f in result["stdout"].strip().split("\n") if f.strip()]
         total = len(remote_files)
         _append_log(task, f"[系统] 共 {total} 个 wrfout 文件，开始下载到本地...")
-        _update_step(task, 5, "download", log=f"共 {total} 个文件，开始下载...")
+        _update_step(task, 3, "download", log=f"共 {total} 个文件，开始下载...")
         for i, rf in enumerate(remote_files):
-            local_path = local_out_dir / Path(rf).name
             fname = Path(rf).name
+            m = re.match(r"wrfout_(d0[1-4])_", fname)
+            domain_dir = local_out_dir / m.group(1) if m else local_out_dir
+            os.makedirs(domain_dir, exist_ok=True)
+            local_path = domain_dir / fname
             _append_log(task, f"[下载] ({i+1}/{total}) {fname}")
-            _update_step(task, 5, "download", log=f"下载: {fname} ({i+1}/{total})")
+            _update_step(task, 3, "download", log=f"下载: {fname} ({i+1}/{total})")
             res = hpc.get_file(rf, str(local_path))
             if res["returncode"] != 0:
                 _append_log(task, f"[错误] 下载失败: {fname}")
-                _update_step(task, 5, "download", log=f"下载失败: {fname} - {res['stderr'][-100:]}")
+                _update_step(task, 3, "download", log=f"下载失败: {fname} - {res['stderr'][-100:]}")
         _append_log(task, "[成功] 所有文件下载完成")
 
     finally:
         hpc.close()
 
     # 生成可视化（从对应 wrfout 子目录读取）
-    _update_step(task, 6, "viz")
+    _update_step(task, 4, "viz")
     viz_name = wrfout_tag(params)
     start_dt, end_dt = params_to_dt_range(params)
     run_viz_export(viz_name, start_dt=start_dt, end_dt=end_dt,
                    wrfout_dir=wrfout_dir_for_params(params),
-                   ref_lat=params['ref_lat'], ref_lon=params['ref_lon'])
+                   ref_lat=params['ref_lat'], ref_lon=params['ref_lon'], params=params)
     # 删除 wrfout 结果文件（已生成 viz，不再需要原始数据）
     _delete_wrfout(wrfout_dir_for_params(params))
     task["viz_url"] = f"/visualize/{viz_name}"
@@ -2011,6 +2933,70 @@ def make_log_callback(task):
     return callback
 
 
+def _remote_shell_path(path):
+    """远端命令中的路径转义；保留开头 ~ 让 shell 能展开家目录。"""
+    path = str(path)
+    if path.startswith("~/"):
+        return "~/" + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
+def _verify_remote_shell_script(hpc, task, remote_path, label):
+    """校验远端 shell 脚本语法；失败时把上下文写入任务日志并阻止启动。"""
+    quoted = _remote_shell_path(remote_path)
+    result = hpc.execute(f"bash -n {quoted} 2>&1", timeout=30)
+    if result.get("returncode") == 0:
+        _append_log(task, f"[成功] {label} 语法校验通过")
+        return
+
+    output = (result.get("stdout") or "").strip()
+    _append_log(task, f"[错误] {label} 语法校验失败")
+    if output:
+        for line in output.splitlines()[-8:]:
+            _append_log(task, f"[{label}] {line}")
+    context = hpc.execute(f"nl -ba {quoted} | tail -80", timeout=30)
+    context_text = (context.get("stdout") or "").strip()
+    if context_text:
+        _append_log(task, f"[{label}] 末尾上下文:")
+        for line in context_text.splitlines()[-20:]:
+            _append_log(task, f"[{label}] {line}")
+    raise RuntimeError(f"{label} 语法校验失败: {(output.splitlines() or ['未知错误'])[-1]}")
+
+
+def _strip_ansi(text):
+    return re.sub(r"\x1b\[[0-9;]*m", "", text or "")
+
+
+def _sync_remote_logs(hpc, task, remote_paths, seen_counts):
+    """读取远端关键日志的新增行，让任务页能看到 WPS/WRF 内部进度。"""
+    for label, path in remote_paths:
+        try:
+            result = hpc.execute(f"test -f {path} && tail -80 {path} || true", timeout=20)
+        except Exception as e:
+            _append_log(task, f"[远端日志] {label} 读取失败: {e}")
+            continue
+        lines = [_strip_ansi(line).strip() for line in result.get("stdout", "").splitlines()]
+        lines = [line for line in lines if line and not line.startswith("$ ") and not line.startswith("EC:")]
+        start = seen_counts.get(path, 0)
+        if len(lines) < start:
+            start = 0
+        for line in lines[start:]:
+            _append_log(task, f"[{label}] {line}")
+            if label == "阶段":
+                try:
+                    data = json.loads(line)
+                    with tasks_lock:
+                        task["remote_stage"] = data.get("stage", "")
+                        task["stage_status"] = data
+                        if data.get("status") == "error":
+                            task["remote_error_summary"] = data.get("message", "")
+                        elif data.get("stage") == "data" and data.get("status") == "running":
+                            task["log"] = data.get("message") or "数据准备中"
+                except Exception:
+                    pass
+        seen_counts[path] = len(lines)
+
+
 def find_color_schemes():
     """获取颜色方案配置（供模板使用）"""
     from wrfbaidumap import WRFVisualizer
@@ -2021,7 +3007,10 @@ def find_color_schemes():
 def _update_step(task, step, step_name, log=""):
     """更新任务步骤状态"""
     with tasks_lock:
+        if task.get("status") == "cancelled":
+            return
         task["current_step"] = step
+        task["stage"] = step_name
         task["status"] = "running"
         if log:
             task["log"] = log
@@ -2043,8 +3032,11 @@ def _append_log(task, line):
 def _finish_task(task):
     """标记任务完成"""
     with tasks_lock:
+        if task.get("status") == "cancelled":
+            return
         task["status"] = "done"
-        task["current_step"] = 7
+        task["stage"] = "done"
+        task["current_step"] = 5
 
 
 def _delete_wrfout(wrfout_dir):
@@ -2061,8 +3053,23 @@ def _delete_wrfout(wrfout_dir):
 
 @app.route("/")
 def index():
-    api_key = os.environ.get("BAIDU_MAP_AK", "68jOM2M5FcMvsrgiGnZsh7kG3u6Uv2yv")
-    return render_template_string(INDEX_HTML, api_key=api_key)
+    return render_template_string(INDEX_HTML)
+
+
+@app.route("/config")
+def config_page():
+    return render_template_string(CONFIG_HTML)
+
+
+@app.route("/task/<task_id>")
+def task_page(task_id):
+    with tasks_lock:
+        exists = task_id in tasks
+    if not exists:
+        return render_template_string(
+            TASK_HTML.replace("__TASK_ID__", task_id),
+        ), 404
+    return render_template_string(TASK_HTML.replace("__TASK_ID__", task_id))
 
 
 @app.route("/api/physics-options")
@@ -2120,7 +3127,10 @@ def submit():
     # 确保所有物理参数都是整数类型
     for k in PHYSICS_PRESETS.get("默认通用", {}).keys():
         if k in data:
-            data[k] = int(data[k])
+            try:
+                data[k] = int(data[k])
+            except (TypeError, ValueError):
+                return jsonify({"error": f"{k} 必须是整数"}), 400
 
     # 校验物理参数兼容性
     is_valid, warnings = validate_physics(data)
@@ -2137,8 +3147,86 @@ def submit():
     # 自动设置 num_metgrid_levels
     if "num_metgrid_levels" not in data:
         data["num_metgrid_levels"] = 34 if data_source == "gfs" else 38
+    else:
+        try:
+            data["num_metgrid_levels"] = int(data["num_metgrid_levels"])
+        except (TypeError, ValueError):
+            return jsonify({"error": "num_metgrid_levels 必须是整数"}), 400
 
-    task_id = uuid.uuid4().hex[:12]
+    # 域名参数校验 (支持 D01-D04)
+    try:
+        data["max_dom"] = int(data.get("max_dom", 1))
+    except (TypeError, ValueError):
+        return jsonify({"error": "max_dom 必须是整数"}), 400
+    if data["max_dom"] < 1 or data["max_dom"] > 4:
+        return jsonify({"error": "嵌套层数必须在 1-4 之间"}), 400
+
+    # 校验并填充每层域名参数
+    for lvl in range(1, data["max_dom"] + 1):
+        for field in ["dx", "dy", "e_we", "e_sn"]:
+            key = f"{field}_d0{lvl}"
+            default = {1: {"dx": 27000, "dy": 27000, "e_we": 100, "e_sn": 80},
+                       2: {"dx": 9000, "dy": 9000, "e_we": 79, "e_sn": 61},
+                       3: {"dx": 3000, "dy": 3000, "e_we": 64, "e_sn": 46},
+                       4: {"dx": 1000, "dy": 1000, "e_we": 55, "e_sn": 40}}.get(lvl, {}).get(field, 0)
+            try:
+                data[key] = int(data.get(key, default))
+            except (TypeError, ValueError):
+                return jsonify({"error": f"{key} 必须是整数"}), 400
+            if data[key] <= 0:
+                return jsonify({"error": f"{key} 必须大于 0"}), 400
+
+    # 嵌套比校验 (dx 和 dy)
+    for lvl in range(2, data["max_dom"] + 1):
+        parent_dx = data[f"dx_d0{lvl-1}"]
+        child_dx = data[f"dx_d0{lvl}"]
+        parent_dy = data[f"dy_d0{lvl-1}"]
+        child_dy = data[f"dy_d0{lvl}"]
+        if child_dx >= parent_dx or child_dy >= parent_dy:
+            return jsonify({"error": f"D0{lvl} 分辨率不能大于等于 D0{lvl-1}"}), 400
+        ratio_x = round(parent_dx / child_dx)
+        ratio_y = round(parent_dy / child_dy)
+        if ratio_x != ratio_y:
+            return jsonify({"error": f"dx/dy 嵌套比必须一致 (dx:{ratio_x}, dy:{ratio_y})"}), 400
+        if ratio_x not in (3, 5):
+            return jsonify({"error": f"dx/dy 嵌套比 ({ratio_x}) 仅支持 3 或 5"}), 400
+        data[f"grid_ratio_d0{lvl}"] = ratio_x
+        data[f"e_we_d0{lvl}"] = normalize_nested_grid_count(data[f"e_we_d0{lvl}"], ratio_x)
+        data[f"e_sn_d0{lvl}"] = normalize_nested_grid_count(data[f"e_sn_d0{lvl}"], ratio_x)
+
+    data["i_parent_start_d01"] = 1
+    data["j_parent_start_d01"] = 1
+    for lvl in range(2, data["max_dom"] + 1):
+        for axis, legacy_key in (("i", "i_parent_start"), ("j", "j_parent_start")):
+            key = f"{axis}_parent_start_d0{lvl}"
+            default = data.get(legacy_key, 11) if lvl == 2 else 6
+            try:
+                data[key] = int(data.get(key, default))
+            except (TypeError, ValueError):
+                return jsonify({"error": f"{key} 必须是整数"}), 400
+            if data[key] < 1:
+                return jsonify({"error": f"{key} 必须大于等于 1"}), 400
+
+    # 子域边界检查
+    for lvl in range(2, data["max_dom"] + 1):
+        ip = data[f"i_parent_start_d0{lvl}"]
+        jp = data[f"j_parent_start_d0{lvl}"]
+        ratio = data[f"grid_ratio_d0{lvl}"]
+        child_width_on_parent = (data[f"e_we_d0{lvl}"] - 1) / ratio
+        child_height_on_parent = (data[f"e_sn_d0{lvl}"] - 1) / ratio
+        child_end_i = ip + child_width_on_parent
+        child_end_j = jp + child_height_on_parent
+        if child_end_i > data[f"e_we_d0{lvl-1}"]:
+            return jsonify({"error": f"D0{lvl} 不能超出 D0{lvl-1} 的 EW 边界"}), 400
+        if child_end_j > data[f"e_sn_d0{lvl-1}"]:
+            return jsonify({"error": f"D0{lvl} 不能超出 D0{lvl-1} 的 NS 边界"}), 400
+    # 最小网格数检查
+    for lvl in range(1, data["max_dom"] + 1):
+        if data[f"e_we_d0{lvl}"] < 10 or data[f"e_sn_d0{lvl}"] < 10:
+            return jsonify({"error": f"D0{lvl} 网格数不能小于 10"}), 400
+
+    display_id = task_display_id(data)
+    task_id = display_id
 
     # 判断是否需要超算
     # 优先级：默认快速路径 > 精确匹配本地 viz > 精确匹配本地 wrfout > 时间包含匹配 viz/wrfout > 超算
@@ -2153,6 +3241,8 @@ def submit():
         tasks[task_id] = {
             "status": "pending",
             "params": data,
+            "display_id": display_id,
+            "params_summary": task_params_summary(data),
             "current_step": 0,
             "needs_password": needs_password,
             "log": "",
@@ -2162,6 +3252,30 @@ def submit():
 
     run_task(task_id, data)
     return jsonify({"task_id": task_id, "needs_password": needs_password})
+
+
+@app.route("/api/tasks")
+def api_tasks():
+    """返回当前进程内未结束任务摘要，不包含密码。"""
+    unfinished = []
+    with tasks_lock:
+        for task_id, task in tasks.items():
+            if task.get("status") in {"done", "error", "cancelled"}:
+                continue
+            unfinished.append(task_public_snapshot(task_id, task))
+    unfinished.sort(key=lambda item: item["id"], reverse=True)
+    return jsonify(unfinished)
+
+
+@app.route("/api/tasks/<task_id>")
+def api_task(task_id):
+    """返回单个任务当前状态，不包含密码。"""
+    with tasks_lock:
+        task = tasks.get(task_id)
+        if not task:
+            return jsonify({"error": "任务不存在"}), 404
+        snapshot = task_public_snapshot(task_id, task)
+    return jsonify(snapshot)
 
 
 @app.route("/password", methods=["POST"])
@@ -2205,9 +3319,16 @@ def stream(task_id):
 
             data = {
                 "status": status,
+                "display_id": task.get("display_id", task_id),
+                "stage": task.get("stage", ""),
+                "remote_stage": task.get("remote_stage", ""),
+                "stage_status": task.get("stage_status", {}),
+                "remote_error_summary": task.get("remote_error_summary", ""),
+                "upload_method": task.get("upload_method", ""),
                 "current_step": step,
                 "log": log,
                 "logs": logs,
+                "params_summary": task.get("params_summary") or task_params_summary(task.get("params", {})),
             }
 
             if status == "done":
@@ -2216,6 +3337,10 @@ def stream(task_id):
                 break
             elif status == "error":
                 data["error"] = task.get("error", "未知错误")
+                yield f"data: {json.dumps(data)}\n\n"
+                break
+            elif status == "cancelled":
+                data["error"] = "任务已被用户取消"
                 yield f"data: {json.dumps(data)}\n\n"
                 break
 
@@ -2231,12 +3356,10 @@ def stream(task_id):
 @app.route("/visualize/<viz_id>")
 def visualize(viz_id):
     """可视化页面（Flask 渲染，非静态 HTML）"""
-    api_key = os.environ.get("BAIDU_MAP_AK", "68jOM2M5FcMvsrgiGnZsh7kG3u6Uv2yv")
     color_schemes = find_color_schemes()
     return render_template(
         "visualization.html",
         viz_id=viz_id,
-        api_key=api_key,
         color_schemes=color_schemes
     )
 
@@ -2247,7 +3370,17 @@ def viz_data(viz_id, data_type):
     allowed = {"polygons", "variables", "meta"}
     if data_type not in allowed:
         return jsonify({"error": "不支持的数据类型"}), 400
-    file_path = OUTPUT_DIR / "viz" / viz_id / f"{data_type}.json"
+    viz_dir = resolve_viz_dir(viz_id)
+    if not viz_dir:
+        return jsonify({"error": "非法 viz_id"}), 400
+    domain = request.args.get("domain", "").lower()
+    if domain:
+        if not DOMAIN_RE.fullmatch(domain):
+            return jsonify({"error": "非法 domain"}), 400
+        domain_file = viz_dir / domain / f"{data_type}.json"
+        file_path = domain_file if domain_file.exists() else viz_dir / f"{data_type}.json"
+    else:
+        file_path = viz_dir / f"{data_type}.json"
     if not file_path.exists():
         return jsonify({"error": "数据不存在"}), 404
     return send_file(str(file_path), mimetype="application/json")
@@ -2277,6 +3410,9 @@ def history():
                         "lat": round(center[1], 3),
                         "lon": round(center[0], 3),
                         "sig": "default",
+                        "display_id": meta.get("file_name", "default"),
+                        "data_source": meta.get("data_source", ""),
+                        "max_dom": len(meta.get("available_domains", [])) or 1,
                         "has_viz": True,
                         "wrfout_count": 0,
                         "view_url": "/visualize/default",
@@ -2313,6 +3449,9 @@ def history():
                 "lon": round(center[0], 3),
                 "dir_name": "",
                 "sig": vname,
+                "display_id": meta.get("file_name", vname),
+                "data_source": meta.get("data_source", ""),
+                "max_dom": len(meta.get("available_domains", [])) or 1,
                 "has_viz": True,
                 "wrfout_count": 0,
                 "view_url": f"/visualize/{vname}",
@@ -2331,6 +3470,25 @@ def history():
         deduped.append(item)
 
     return jsonify(deduped)
+
+
+@app.route("/api/history/<path:viz_id>", methods=["DELETE"])
+def delete_history(viz_id):
+    """删除单个可视化历史目录。"""
+    viz_dir = resolve_viz_dir(viz_id)
+    if not viz_dir:
+        return jsonify({"error": "非法 viz_id"}), 400
+    if viz_dir.name == "default" or viz_dir.is_symlink():
+        return jsonify({"error": "default 或符号链接结果不能删除"}), 400
+    if not viz_dir.exists():
+        return jsonify({"error": "历史结果不存在"}), 404
+    if not viz_dir.is_dir():
+        return jsonify({"error": "历史结果不是目录"}), 400
+    try:
+        shutil.rmtree(viz_dir)
+    except OSError as exc:
+        return jsonify({"error": f"删除失败: {exc}"}), 500
+    return jsonify({"status": "ok"})
 
 
 @app.route("/api/generate-viz", methods=["POST"])

@@ -1,0 +1,1 @@
+{"center": [118.538147, 31.975939], "coordinate_system": "wgs84", "default_var": "T2", "time_labels": ["2025-12-03_00:00:00", "2025-12-03_01:00:00", "2025-12-03_02:00:00", "2025-12-03_04:00:00", "2025-12-03_05:00:00", "2025-12-03_06:00:00"], "num_times": 6, "sample_step": 1, "file_name": "merged_6_files", "has_multiple_times": true}

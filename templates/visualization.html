@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WRF 气象数据可视化</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f0f2f5; }
@@ -47,7 +48,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 </div>
 
 <div class="info">
-    <span id="fileInfo">WRF 气象数据可视化 - 百度地图</span>
+    <span id="fileInfo">WRF 气象数据可视化</span>
     <a href="/">返回首页</a>
 </div>
 
@@ -79,16 +80,8 @@ let meta = null;
 let map = null;
 let overlays = [];
 
-function waitForBMap() {
-    return new Promise(resolve => {
-        if (typeof BMap !== 'undefined') { resolve(); return; }
-        const t = setInterval(() => {
-            if (typeof BMap !== 'undefined') { clearInterval(t); resolve(); }
-        }, 50);
-    });
-}
 </script>
-<script src="https://api.map.baidu.com/api?v=3.0&ak={{ api_key }}"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 let animInterval = null;
 let currentVar = '';
@@ -119,7 +112,6 @@ async function loadData() {
         document.getElementById('fileInfo').textContent =
             `WRF 气象数据可视化 - ${meta.file_name} | ${gridData.length} 网格 | ${meta.num_times} 时间步`;
 
-        await waitForBMap();
         initMap();
     } catch (e) {
         document.getElementById('loadingOverlay').innerHTML =
@@ -128,16 +120,62 @@ async function loadData() {
 }
 
 function initMap() {
-    map = new BMap.Map("mapContainer");
-    map.centerAndZoom(new BMap.Point(meta.center[0], meta.center[1]), 10);
-    map.enableScrollWheelZoom(true);
-    map.addControl(new BMap.NavigationControl());
+    const center = toWgsPoint(meta.center);
+    map = L.map("mapContainer").setView([center[1], center[0]], 9);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 18,
+        attribution: '&copy; OpenStreetMap contributors',
+    }).addTo(map);
 
     populateControls();
     drawGrids();
     updateLegend();
     document.getElementById('loadingOverlay').classList.add('hidden');
     setTimeout(locateMap, 500);
+}
+
+function isLegacyBd09Data() {
+    return meta && meta.coordinate_system !== 'wgs84';
+}
+
+function marsDelta(lat, lng) {
+    const a = 6378245.0, ee = 0.00669342162296594323;
+    function tLat(x, y) {
+        let r = -100 + 2*x + 3*y + 0.2*y*y + 0.1*x*y + 0.2*Math.sqrt(Math.abs(x));
+        r += (20*Math.sin(6*x*Math.PI) + 20*Math.sin(2*x*Math.PI)) * 2/3;
+        r += (20*Math.sin(y*Math.PI) + 40*Math.sin(y/3*Math.PI)) * 2/3;
+        r += (160*Math.sin(y/12*Math.PI) + 320*Math.sin(y*Math.PI/30)) * 2/3;
+        return r;
+    }
+    function tLng(x, y) {
+        let r = 300 + x + 2*y + 0.1*x*x + 0.1*x*y + 0.1*Math.sqrt(Math.abs(x));
+        r += (20*Math.sin(6*x*Math.PI) + 20*Math.sin(2*x*Math.PI)) * 2/3;
+        r += (20*Math.sin(x*Math.PI) + 40*Math.sin(x/3*Math.PI)) * 2/3;
+        r += (150*Math.sin(x/12*Math.PI) + 300*Math.sin(x/30*Math.PI)) * 2/3;
+        return r;
+    }
+    const dLat = tLat(lng - 105, lat - 35), dLng = tLng(lng - 105, lat - 35);
+    const rad = lat / 180 * Math.PI, magic = 1 - ee * Math.sin(rad) * Math.sin(rad);
+    const sqrtM = Math.sqrt(magic);
+    return { lat: dLat * 180 / ((a*(1-ee)) / (magic*sqrtM) * Math.PI),
+             lng: dLng * 180 / (a / sqrtM * Math.cos(rad) * Math.PI) };
+}
+
+function gcj02ToWgs84(lng, lat) {
+    const d = marsDelta(lat, lng);
+    return [lng - d.lng, lat - d.lat];
+}
+
+function bd09ToWgs84(lng, lat) {
+    const x_pi = Math.PI * 3000 / 180;
+    const x = lng - 0.0065, y = lat - 0.006;
+    const z = Math.sqrt(x*x + y*y) - 0.00002 * Math.sin(y * x_pi);
+    const theta = Math.atan2(y, x) - 0.000003 * Math.cos(x * x_pi);
+    return gcj02ToWgs84(z * Math.cos(theta), z * Math.sin(theta));
+}
+
+function toWgsPoint(point) {
+    return isLegacyBd09Data() ? bd09ToWgs84(point[0], point[1]) : point;
 }
 
 function populateControls() {
@@ -201,35 +239,34 @@ function updateLegend() {
 }
 
 function drawGrids() {
-    overlays.forEach(o => map.removeOverlay(o));
+    overlays.forEach(o => map.removeLayer(o));
     overlays = [];
     const values = varData[currentVar].all_times_values[currentTime];
     if (!values) return;
     gridData.forEach((grid, idx) => {
         const color = getColor(values[idx], currentVar);
-        const points = grid.points.map(p => new BMap.Point(p[0], p[1]));
-        const poly = new BMap.Polygon(points, {
-            strokeColor: color, strokeWeight: 1, strokeOpacity: 0.8,
+        const points = grid.points.map(p => {
+            const wgs = toWgsPoint(p);
+            return [wgs[1], wgs[0]];
+        });
+        const poly = L.polygon(points, {
+            color: color, weight: 1, opacity: 0.8,
             fillColor: color, fillOpacity: 0.6
         });
-        poly.addEventListener('click', () => {
-            const infoWin = new BMap.InfoWindow(
-                `<div style="min-width:200px;">
-                    <b>${currentVar}</b>: ${values[idx].toFixed(2)} ${varData[currentVar].units}<br>
-                    <b>位置</b>: (${grid.center_lat.toFixed(2)}°N, ${grid.center_lon.toFixed(2)}°E)
-                </div>`,
-                {width: 220}
-            );
-            map.openInfoWindow(infoWin, poly.getBounds().getCenter());
-        });
-        map.addOverlay(poly);
+        poly.bindPopup(
+            `<div style="min-width:200px;">
+                <b>${currentVar}</b>: ${values[idx].toFixed(2)} ${varData[currentVar].units}<br>
+                <b>位置</b>: (${grid.center_lat.toFixed(2)}°N, ${grid.center_lon.toFixed(2)}°E)
+            </div>`
+        );
+        poly.addTo(map);
         overlays.push(poly);
     });
 }
 
 function toggleDisplay() {
     if (overlays.length) {
-        overlays.forEach(o => map.removeOverlay(o));
+        overlays.forEach(o => map.removeLayer(o));
         overlays = [];
     } else drawGrids();
 }
@@ -271,8 +308,11 @@ function showStats() {
 
 function locateMap() {
     const points = [];
-    gridData.forEach(g => g.points.forEach(p => points.push(new BMap.Point(p[0], p[1]))));
-    if (points.length) map.setViewport(points);
+    gridData.forEach(g => g.points.forEach(p => {
+        const wgs = toWgsPoint(p);
+        points.push([wgs[1], wgs[0]]);
+    }));
+    if (points.length) map.fitBounds(points);
 }
 
 loadData();
