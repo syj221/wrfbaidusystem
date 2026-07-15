@@ -5,15 +5,19 @@ import json
 import hashlib
 import os
 import re
+import selectors
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
-from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pexpect
@@ -25,7 +29,10 @@ BASE_DIR = Path(__file__).parent
 WRFOUT_DIR = BASE_DIR / "wrfoutdata"
 OUTPUT_DIR = BASE_DIR / "outdata"
 VIZ_SCRIPT = BASE_DIR / "wrfbaidumap.py"
-WRF_SH = BASE_DIR / "wrf.sh"
+WRF_CORE_SH = BASE_DIR / "wrf.sh"
+WRF_LOCAL_GFS_SH = BASE_DIR / "wrf_local_gfs.sh"
+WRF_HPC_ERA5_SH = BASE_DIR / "wrf_hpc_era5.sh"
+WRF_HPC_GFS_SH = BASE_DIR / "wrf_hpc_gfs.sh"
 DOMAIN_RE = re.compile(r"^d0[1-4]$")
 
 # 默认参数（对应现有 wrfout 数据）
@@ -91,6 +98,13 @@ PHYSICS_COMPAT_RULES = [
     ("sf_surface_physics", 4, "num_land_cat", [21]),    # Noah-MP → MODIS 21
     ("sf_urban_physics", 1, "sf_surface_physics", [2, 4]),  # UCM → Noah/Noah-MP
 ]
+
+ASSIMILATION_SCHEMES = {
+    "off": {"label": "关闭", "grid_fdda": 0, "guv": 0.0, "gt": 0.0, "gq": 0.0},
+    "fdda_weak": {"label": "弱网格松弛", "grid_fdda": 1, "guv": 0.0001, "gt": 0.0001, "gq": 0.00001},
+    "fdda_standard": {"label": "标准网格松弛", "grid_fdda": 1, "guv": 0.0003, "gt": 0.0003, "gq": 0.00003},
+    "fdda_strong": {"label": "强网格松弛", "grid_fdda": 1, "guv": 0.0006, "gt": 0.0006, "gq": 0.00006},
+}
 
 # 物理参数可选值 (供前端使用)
 PHYSICS_OPTIONS = {
@@ -163,6 +177,23 @@ def validate_physics(params):
 HPC_HOST = "chaosuan"
 HPC_USER = "xjm_shaoyongjin"
 HPC_REMOTE_DIR = "~/WRFwork"
+WRF_EXECUTION_MODE = os.environ.get("WRF_EXECUTION_MODE", "hpc").strip().lower()
+WRF_LOCAL_WORK_DIR = Path(os.environ.get("WRF_LOCAL_WORK_DIR", Path.home() / "wrf-macos" / "work"))
+GFS_LOCAL_CACHE_DIR = Path(os.environ.get("GFS_LOCAL_CACHE_DIR", BASE_DIR / "gfs_cache"))
+GFS_AVAILABILITY_LOOKBACK_HOURS = int(os.environ.get("GFS_AVAILABILITY_LOOKBACK_HOURS", "48"))
+GFS_AUTO_HOURS = 72
+GFS_DEFAULT_FILE_INTERVAL_HOURS = 6
+GFS_DOWNLOAD_WORKERS = max(1, min(3, int(os.environ.get("GFS_DOWNLOAD_WORKERS", "3"))))
+GFS_UPLOAD_WORKERS = max(1, min(2, int(os.environ.get("GFS_UPLOAD_WORKERS", "2"))))
+GFS_UPLOAD_CHUNK_SIZE = max(64 * 1024, int(os.environ.get("GFS_UPLOAD_CHUNK_SIZE", str(1024 * 1024))))
+GFS_UPLOAD_MIN_CHUNK_SIZE = 64 * 1024
+GFS_UPLOAD_MAX_ATTEMPTS = max(1, int(os.environ.get("GFS_UPLOAD_MAX_ATTEMPTS", "3")))
+GFS_REMOTE_LOCK_WAIT_SECONDS = max(10, int(os.environ.get("GFS_REMOTE_LOCK_WAIT_SECONDS", "180")))
+GFS_REMOTE_LOCK_STALE_SECONDS = max(300, int(os.environ.get("GFS_REMOTE_LOCK_STALE_SECONDS", "300")))
+HPC_LOG_POLL_SECONDS = max(10, int(os.environ.get("HPC_LOG_POLL_SECONDS", "15")))
+HPC_TRANSFER_HOST = os.environ.get("HPC_TRANSFER_HOST", HPC_HOST)
+HPC_TRANSFER_USER = os.environ.get("HPC_TRANSFER_USER", HPC_USER)
+HPC_TRANSFER_BASE_DIR = os.environ.get("HPC_TRANSFER_BASE_DIR", "")
 
 # 任务状态管理
 tasks = {}
@@ -399,7 +430,10 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
                 </div>
                 <!-- 数据源 -->
                 <div class="form-row">
+                    <div class="form-group"><label>执行方式</label><select id="executionMode" onchange="onExecutionModeChange()"><option value="local">本地 Mac（GFS）</option><option value="hpc">超算（ERA5 / GFS）</option></select></div>
                     <div class="form-group"><label>数据源</label><select id="dataSource" onchange="onDataSourceChange()"><option value="era5">ERA5 (再分析)</option><option value="gfs">GFS (预报)</option></select></div>
+                    <div class="form-group"><label>GFS文件间隔</label><select id="gfsFileIntervalHours"><option value="6" selected>6小时</option><option value="3">3小时</option><option value="1">1小时</option><option value="12">12小时</option><option value="24">24小时</option></select></div>
+                    <div class="form-group"><label>同化方案</label><select id="assimilationScheme"><option value="off" selected>关闭</option><option value="fdda_weak">弱网格松弛</option><option value="fdda_standard">标准网格松弛</option><option value="fdda_strong">强网格松弛</option></select></div>
                 </div>
                 <!-- 物理方案 -->
                 <div class="form-row">
@@ -436,6 +470,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
             </form>
             <div class="actions">
                 <button class="btn btn-primary" onclick="submitTask()">🚀 提交任务</button>
+                <span id="retryNotice" style="display:none;margin-left:10px;color:#1565c0;font-size:13px;"></span>
                 <button class="btn btn-secondary" onclick="closeConfigPanel()">取消</button>
                 <span class="hint">提交后将在超算运行 WRF 模拟</span>
             </div>
@@ -502,6 +537,7 @@ const DOMAIN_COLORS = ['#1a73e8','#e53935','#2e7d32','#ff9800'];
 const DOMAIN_OVERLAYS = [];
 let domainConfigs = [{dx:27000, dy:27000, e_we:100, e_sn:80, i_parent_start:1, j_parent_start:1, grid_ratio:1, centerLat:null, centerLng:null}];
 let vizMap = null, vizGridData = null, vizVarData = null, vizMeta = null;
+let vizDomainData = {}, vizVisibleDomains = [], vizTimeLabels = [];
 let vizOverlays = [], vizBoundaryOverlays = [], vizCurrentVar = '', vizCurrentTime = 0, vizCurrentDomain = '', vizAnimTimer = null;
 let activeTasks = {};  // {taskId: {status, logs, viz_url, es, ...}}
 let selectedTaskId = null;
@@ -610,15 +646,12 @@ async function loadVizById(vizId) {
     const meta = await fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/meta').then(fetchJsonOrError);
     vizMeta=meta;
     vizCurrentDomain = meta.default_domain || (meta.available_domains||[]).slice(-1)[0] || '';
-    const qs = vizCurrentDomain ? '?domain='+encodeURIComponent(vizCurrentDomain) : '';
-    const [polygons, variables] = await Promise.all([
-        fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/polygons'+qs).then(fetchJsonOrError),
-        fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/variables'+qs).then(fetchJsonOrError),
-    ]);
-    vizGridData=polygons; vizVarData=variables; vizMeta=meta;
-    vizCurrentVar=meta.default_var||Object.keys(variables)[0]; vizCurrentTime=0;
+    vizDomainData = {};
+    await loadVizDomains(vizId, [vizCurrentDomain]);
+    rebuildVizData([vizCurrentDomain]);
+    vizCurrentVar=meta.default_var||Object.keys(vizVarData)[0]; vizCurrentTime=0;
     showVizMap();
-    document.getElementById('headerInfo').textContent=`${meta.file_name||vizId} | ${(vizCurrentDomain||'单层').toUpperCase()} | ${polygons.length} 网格 | ${meta.num_times||0} 时间步`;
+    updateVizHeader();
     const stats = document.getElementById('vizStatsPanel');
     if (stats) { stats.classList.remove('active'); stats.innerHTML = ''; }
     initVizMap();
@@ -627,20 +660,70 @@ async function reloadVizDomain() {
     if (!vizMeta || !vizMeta.file_name && !window.currentVizId) return;
     const vizId = window.currentVizId;
     const domain = document.getElementById('vizDomainSelect').value;
-    if (domain === 'all') {
-        vizCurrentDomain = vizMeta.default_domain || (vizMeta.available_domains||[]).slice(-1)[0] || '';
-    } else {
-        vizCurrentDomain = domain;
+    const domains = vizMeta.available_domains || (vizMeta.domains || []).map(d=>d.id) || ['d01'];
+    const requestedDomains = domain === 'all' ? domains : [domain];
+    const results = await Promise.allSettled(requestedDomains.map(d => loadVizDomainData(vizId, d)));
+    const loadedDomains = requestedDomains.filter((d, i) => results[i].status === 'fulfilled');
+    if (!loadedDomains.length) throw new Error('未能加载所选嵌套层的数据');
+    if (loadedDomains.length !== requestedDomains.length) {
+        console.warn('部分嵌套层数据不可用', results);
     }
-    const qs = vizCurrentDomain ? '?domain='+encodeURIComponent(vizCurrentDomain) : '';
-    const [polygons, variables] = await Promise.all([
+    vizCurrentDomain = domain;
+    rebuildVizData(loadedDomains);
+    vizCurrentVar = vizVarData[vizCurrentVar] ? vizCurrentVar : (vizMeta.default_var && vizVarData[vizMeta.default_var] ? vizMeta.default_var : Object.keys(vizVarData)[0]);
+    vizCurrentTime = 0;
+    updateVizHeader();
+    populateVizControls(); drawVizGrids(); drawVizDomainBounds(); updateVizLegend(); fitVizView();
+}
+async function loadVizDomainData(vizId, domain) {
+    if (vizDomainData[domain]) return vizDomainData[domain];
+    const qs = '?domain='+encodeURIComponent(domain);
+    const [polygons, variables, meta] = await Promise.all([
         fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/polygons'+qs).then(fetchJsonOrError),
         fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/variables'+qs).then(fetchJsonOrError),
+        fetch('/api/viz-data/'+encodeURIComponent(vizId)+'/meta'+qs).then(fetchJsonOrError),
     ]);
-    vizGridData = polygons; vizVarData = variables;
-    vizCurrentVar = vizMeta.default_var || Object.keys(variables)[0]; vizCurrentTime = 0;
-    document.getElementById('headerInfo').textContent=`${vizMeta.file_name||vizId} | ${(domain==='all'?'全部边界+'+vizCurrentDomain:vizCurrentDomain||'单层').toUpperCase()} | ${polygons.length} 网格 | ${vizMeta.num_times||0} 时间步`;
-    populateVizControls(); drawVizGrids(); drawVizDomainBounds(); updateVizLegend(); fitVizView();
+    vizDomainData[domain] = {polygons, variables, meta};
+    return vizDomainData[domain];
+}
+async function loadVizDomains(vizId, domains) {
+    await Promise.all(domains.filter(Boolean).map(domain => loadVizDomainData(vizId, domain)));
+}
+function rebuildVizData(domains) {
+    vizVisibleDomains = domains.filter(domain => vizDomainData[domain]);
+    const dataSets = vizVisibleDomains.map(domain => vizDomainData[domain]);
+    if (!dataSets.length) { vizGridData=[]; vizVarData={}; vizTimeLabels=[]; return; }
+    const variableNames = Object.keys(dataSets[0].variables).filter(key => dataSets.every(data => data.variables[key]));
+    const baseTimes = dataSets[0].meta.time_labels || vizMeta.time_labels || [];
+    vizTimeLabels = baseTimes.filter(label => dataSets.every(data => (data.meta.time_labels || vizMeta.time_labels || []).includes(label)));
+    if (!vizTimeLabels.length) vizTimeLabels = baseTimes;
+    vizGridData = [];
+    vizVisibleDomains.forEach(domain => {
+        vizDomainData[domain].polygons.forEach(grid => vizGridData.push({...grid, domain}));
+    });
+    vizVarData = {};
+    variableNames.forEach(key => {
+        const base = dataSets[0].variables[key];
+        const allTimesValues = vizTimeLabels.map(label => {
+            const values = [];
+            vizVisibleDomains.forEach(domain => {
+                const data = vizDomainData[domain];
+                const labels = data.meta.time_labels || vizMeta.time_labels || [];
+                const index = labels.indexOf(label);
+                const row = data.variables[key].all_times_values[index];
+                if (row) values.push(...row);
+            });
+            return values;
+        });
+        const allValues = allTimesValues.flat();
+        if (!allValues.length) return;
+        vizVarData[key] = {...base, all_times_values:allTimesValues, num_times:vizTimeLabels.length,
+            min:Math.min(...allValues), max:Math.max(...allValues)};
+    });
+}
+function updateVizHeader() {
+    const label = vizCurrentDomain === 'all' ? `全部层 ${vizVisibleDomains.map(d=>d.toUpperCase()).join('/')}` : (vizCurrentDomain || '单层').toUpperCase();
+    document.getElementById('headerInfo').textContent=`${vizMeta.file_name||window.currentVizId} | ${label} | ${vizGridData.length} 网格 | ${vizTimeLabels.length} 时间步`;
 }
 async function loadDefaultViz(historyItems) {
     try {
@@ -667,23 +750,20 @@ function initVizMap() {
 function populateVizControls() {
     const ds = document.getElementById('vizDomainSelect');
     const domains = vizMeta.available_domains || (vizMeta.domains || []).map(d=>d.id) || [];
-    if (domains.length > 1) {
-        ds.style.display = 'inline-block';
-        const selected = ds.value || vizCurrentDomain || vizMeta.default_domain || domains[domains.length-1];
-        ds.innerHTML = domains.map(d=>`<option value="${d}" ${d===selected?'selected':''}>${d.toUpperCase()}</option>`).join('') + `<option value="all" ${selected==='all'?'selected':''}>全部层</option>`;
-    } else {
-        ds.style.display = 'none';
-    }
+    const domainOptions = domains.length ? domains : ['d01'];
+    ds.style.display = 'inline-block';
+    const selected = vizCurrentDomain || ds.value || vizMeta.default_domain || domainOptions[domainOptions.length-1];
+    ds.innerHTML = domainOptions.map(d=>`<option value="${d}" ${d===selected?'selected':''}>${d.toUpperCase()}</option>`).join('') + (domainOptions.length > 1 ? `<option value="all" ${selected==='all'?'selected':''}>全部层</option>` : '');
     const vs = document.getElementById('vizVarSelect');
     vs.innerHTML = Object.entries(vizVarData).map(([k,v])=>`<option value="${k}" ${k===vizCurrentVar?'selected':''}>${k} (${v.units})</option>`).join('');
     const ts = document.getElementById('vizTimeSelect'), ab = document.getElementById('vizAnimateBtn');
-    if (vizMeta.has_multiple_times || vizMeta.num_times>1) {
+    if (vizTimeLabels.length > 1) {
         ts.style.display='inline-block'; ab.style.display='inline-block';
-        ts.innerHTML = (vizMeta.time_labels||[]).map((t,i)=>`<option value="${i}">${t}</option>`).join('');
-        document.getElementById('vizTimeLabel').textContent = '时间: '+(vizMeta.time_labels||['-'])[0];
+        ts.innerHTML = vizTimeLabels.map((t,i)=>`<option value="${i}">${t}</option>`).join('');
+        document.getElementById('vizTimeLabel').textContent = '时间: '+(vizTimeLabels[0]||'-');
     } else {
         ts.style.display='none'; ab.style.display='none';
-        document.getElementById('vizTimeLabel').textContent = (vizMeta.time_labels&&vizMeta.time_labels[0]) ? '时间: '+vizMeta.time_labels[0] : '';
+        document.getElementById('vizTimeLabel').textContent = vizTimeLabels[0] ? '时间: '+vizTimeLabels[0] : '';
     }
 }
 function onVizDomainChange() { reloadVizDomain().catch(e=>alert(e.message)); }
@@ -704,7 +784,7 @@ function drawVizGrids() {
     vizGridData.forEach((g,i)=>{
         const c = getVizColor(vals[i], vizCurrentVar);
         const poly = L.polygon(g.points.map(p=>[p[1],p[0]]), {color:c,weight:1,opacity:.8,fillColor:c,fillOpacity:.6});
-        poly.bindPopup(`<b>${vizCurrentVar}</b>: ${vals[i].toFixed(2)} ${vizVarData[vizCurrentVar].units}<br>位置: ${g.center_lat.toFixed(2)}°N, ${g.center_lon.toFixed(2)}°E`);
+        poly.bindPopup(`<b>${g.domain.toUpperCase()} ${vizCurrentVar}</b>: ${vals[i].toFixed(2)} ${vizVarData[vizCurrentVar].units}<br>位置: ${g.center_lat.toFixed(2)}°N, ${g.center_lon.toFixed(2)}°E`);
         poly.addTo(vizMap); vizOverlays.push(poly);
     });
 }
@@ -720,7 +800,7 @@ function drawVizDomainBounds() {
         }
         const color = DOMAIN_COLORS[idx % DOMAIN_COLORS.length];
         const opacity = (selected === 'all' || d.id === vizCurrentDomain) ? 0.95 : 0.35;
-        const poly = L.polygon(d.bounds.map(p=>[p[1],p[0]]), {color,weight:2,opacity,fill:false,dashArray:d.id===vizCurrentDomain?'':'6 4'});
+        const poly = L.polygon(d.bounds.map(p=>[p[1],p[0]]), {color,weight:2,opacity,fill:false,dashArray:(selected === 'all' || d.id===vizCurrentDomain)?'':'6 4'});
         poly.bindTooltip(d.label || d.id.toUpperCase(), {permanent:false});
         poly.addTo(vizMap); vizBoundaryOverlays.push(poly);
     });
@@ -730,13 +810,13 @@ function refreshVisibleVizStats() {
     if (panel && panel.classList.contains('active')) renderVizStats();
 }
 function onVizVarChange() { vizCurrentVar=document.getElementById('vizVarSelect').value; updateVizLegend(); if(vizOverlays.length) drawVizGrids(); refreshVisibleVizStats(); }
-function onVizTimeChange() { vizCurrentTime=parseInt(document.getElementById('vizTimeSelect').value); document.getElementById('vizTimeLabel').textContent='时间: '+vizMeta.time_labels[vizCurrentTime]; if(vizOverlays.length) drawVizGrids(); refreshVisibleVizStats(); }
+function onVizTimeChange() { vizCurrentTime=parseInt(document.getElementById('vizTimeSelect').value); document.getElementById('vizTimeLabel').textContent='时间: '+vizTimeLabels[vizCurrentTime]; if(vizOverlays.length) drawVizGrids(); refreshVisibleVizStats(); }
 function toggleVizGrids() { if(vizOverlays.length){vizOverlays.forEach(o=>vizMap.removeLayer(o));vizOverlays=[];}else drawVizGrids(); }
 function toggleVizAnimate() {
     const btn=document.getElementById('vizAnimateBtn');
     if(vizAnimTimer){clearInterval(vizAnimTimer);vizAnimTimer=null;btn.textContent='▶ 播放';return;}
     btn.textContent='⏸ 停止';
-    vizAnimTimer=setInterval(()=>{vizCurrentTime=(vizCurrentTime+1)%vizVarData[vizCurrentVar].num_times;document.getElementById('vizTimeSelect').value=vizCurrentTime;document.getElementById('vizTimeLabel').textContent='时间: '+vizMeta.time_labels[vizCurrentTime];if(vizOverlays.length)drawVizGrids();refreshVisibleVizStats();},1000);
+    vizAnimTimer=setInterval(()=>{vizCurrentTime=(vizCurrentTime+1)%vizVarData[vizCurrentVar].num_times;document.getElementById('vizTimeSelect').value=vizCurrentTime;document.getElementById('vizTimeLabel').textContent='时间: '+vizTimeLabels[vizCurrentTime];if(vizOverlays.length)drawVizGrids();refreshVisibleVizStats();},1000);
 }
 function showVizStats() {
     renderVizStats();
@@ -749,7 +829,7 @@ function renderVizStats() {
     if (!vals || !vals.length) return;
     const mn=Math.min(...vals),mx=Math.max(...vals),avg=vals.reduce((a,b)=>a+b)/vals.length;
     const units = vizVarData[vizCurrentVar].units || '';
-    const timeLabel = (vizMeta.time_labels || ['-'])[vizCurrentTime] || '-';
+    const timeLabel = vizTimeLabels[vizCurrentTime] || '-';
     const panel = document.getElementById('vizStatsPanel');
     if (!panel) return;
     panel.innerHTML = `<strong>${vizCurrentVar}</strong> 时间: ${timeLabel}　最小值: ${mn.toFixed(2)} ${units}　最大值: ${mx.toFixed(2)} ${units}　平均值: ${avg.toFixed(2)} ${units}`;
@@ -1044,6 +1124,75 @@ function onDataSourceChange() {
         onPerDomainChange();
     }
 }
+function onExecutionModeChange() {
+    const local = document.getElementById('executionMode').value === 'local';
+    const source = document.getElementById('dataSource');
+    if (local) source.value = 'gfs';
+    source.disabled = local;
+    onDataSourceChange();
+}
+
+async function restoreRetryTask() {
+    const taskId = new URLSearchParams(window.location.search).get('retry_task');
+    if (!taskId) return;
+    const notice = document.getElementById('retryNotice');
+    try {
+        const task = await fetch('/api/tasks/' + encodeURIComponent(taskId)).then(fetchJsonOrError);
+        const p = task.params || {};
+        if (!Object.keys(p).length) throw new Error('任务参数不可用');
+        const pad = n => String(n).padStart(2, '0');
+        document.getElementById('startDate').value = `${p.start_year}-${pad(p.start_month)}-${pad(p.start_day)}`;
+        document.getElementById('endDate').value = `${p.end_year}-${pad(p.end_month)}-${pad(p.end_day)}`;
+        document.getElementById('startHour').value = pad(p.start_hour);
+        document.getElementById('endHour').value = pad(p.end_hour);
+        document.getElementById('refLat').value = p.ref_lat;
+        document.getElementById('refLon').value = p.ref_lon;
+        document.getElementById('executionMode').value = p.execution_mode || 'local';
+        onExecutionModeChange();
+        document.getElementById('dataSource').value = p.data_source || (p.execution_mode === 'hpc' ? 'era5' : 'gfs');
+        onDataSourceChange();
+        document.getElementById('gfsFileIntervalHours').value = p.gfs_file_interval_hours || 6;
+        document.getElementById('assimilationScheme').value = p.assimilation_scheme || 'off';
+
+        const maxDom = Math.max(1, Math.min(4, Number(p.max_dom) || 1));
+        while (getDomainCount() < maxDom) addNestedDomain();
+        while (getDomainCount() > maxDom) removeNestedDomain(getDomainCount());
+        domainConfigs = Array.from({length:maxDom}, (_, index) => {
+            const level = index + 1;
+            const prior = domainConfigs[index] || {};
+            return {
+                dx: Number(p[`dx_d0${level}`]) || prior.dx,
+                dy: Number(p[`dy_d0${level}`]) || Number(p[`dx_d0${level}`]) || prior.dx,
+                e_we: Number(p[`e_we_d0${level}`]) || prior.e_we,
+                e_sn: Number(p[`e_sn_d0${level}`]) || prior.e_sn,
+                grid_ratio: Number(p[`grid_ratio_d0${level}`]) || prior.grid_ratio || 1,
+                i_parent_start: level === 1 ? 1 : (Number(p[`i_parent_start_d0${level}`]) || prior.i_parent_start || 6),
+                j_parent_start: level === 1 ? 1 : (Number(p[`j_parent_start_d0${level}`]) || prior.j_parent_start || 6),
+                centerLat: level === 1 ? Number(p.ref_lat) : prior.centerLat,
+                centerLng: level === 1 ? Number(p.ref_lon) : prior.centerLng,
+            };
+        });
+        domainConfigs.forEach((domain, index) => {
+            const select = document.querySelector(`.domain-dx-sel[data-level="${index + 1}"]`);
+            if (select) select.value = String(domain.dx);
+        });
+        syncDomainInputs();
+        for (let level = 2; level <= maxDom; level++) updateChildCenterFromParentStart(level);
+        updateDomainUI(); drawAllDomainRects();
+
+        ['mp_physics','cu_physics','ra_lw_physics','ra_sw_physics','bl_pbl_physics','sf_sfclay_physics','sf_surface_physics','sf_urban_physics','num_soil_layers','num_land_cat','radt','num_metgrid_levels'].forEach(key => {
+            const element = document.getElementById(key);
+            if (element && p[key] !== undefined) element.value = String(p[key]);
+        });
+        document.getElementById('physicsPreset').value = p.physics_preset || '';
+        validateCompat();
+        notice.textContent = `已恢复任务 ${task.display_id || taskId} 的参数，请检查后重新提交。`;
+        notice.style.display = 'inline';
+    } catch (error) {
+        notice.textContent = `无法恢复原任务参数：${error.message}；已保留默认配置。`;
+        notice.style.display = 'inline';
+    }
+}
 
 // ==================== 提交任务 ====================
 function validateForm() {
@@ -1073,6 +1222,9 @@ function submitTask() {
         ref_lon:parseFloat(document.getElementById('refLon').value),
     };
     params.data_source = document.getElementById('dataSource').value;
+    params.execution_mode = document.getElementById('executionMode').value;
+    params.gfs_file_interval_hours = parseInt(document.getElementById('gfsFileIntervalHours').value || '6');
+    params.assimilation_scheme = document.getElementById('assimilationScheme').value || 'off';
     const physPreset = document.getElementById('physicsPreset').value;
     if(physPreset&&PHYSICS_PRESETS_JS[physPreset]) params.physics_preset = physPreset;
     let invalidPhysics = false;
@@ -1307,6 +1459,7 @@ async function loadRunningTasks() {
 // ==================== 初始化 ====================
 window.addEventListener('DOMContentLoaded', async ()=>{
     initDefaultDates();
+    onExecutionModeChange();
     const params = new URLSearchParams(window.location.search);
     const initialViz = params.get('viz');
     let historyItems = [];
@@ -1341,6 +1494,7 @@ CONFIG_HTML = (
     .replace(
         "window.addEventListener('DOMContentLoaded', async ()=>{\n"
         "    initDefaultDates();\n"
+        "    onExecutionModeChange();\n"
         "    const params = new URLSearchParams(window.location.search);\n"
         "    const initialViz = params.get('viz');\n"
         "    let historyItems = [];\n"
@@ -1357,9 +1511,11 @@ CONFIG_HTML = (
         "    loadRunningTasks();\n"
         "    setInterval(loadRunningTasks, 5000);\n"
         "});",
-        "window.addEventListener('DOMContentLoaded', ()=>{\n"
+        "window.addEventListener('DOMContentLoaded', async ()=>{\n"
         "    initDefaultDates();\n"
+        "    onExecutionModeChange();\n"
         "    openConfigPanel();\n"
+        "    await restoreRetryTask();\n"
         "});",
     )
 )
@@ -1398,6 +1554,13 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 .step-title { font-weight: 700; color: #333; }
 .step-state { margin-top: 2px; font-size: 12px; color: #777; }
 .terminal { background: #1e1e1e; color: #d4d4d4; padding: 12px; border-radius: 8px; font-family: "SF Mono", Menlo, monospace; font-size: 12px; height: 330px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+.log-toolbar { display:flex; justify-content:space-between; gap:10px; align-items:center; margin-bottom:10px; flex-wrap:wrap; }
+.log-tabs { display:flex; gap:6px; flex-wrap:wrap; }
+.log-tab { border:1px solid #d8deea; background:#f7f9fc; color:#333; padding:6px 10px; border-radius:7px; font-size:12px; font-weight:700; cursor:pointer; }
+.log-tab.active { background:#1a73e8; border-color:#1a73e8; color:#fff; }
+.log-tools { display:flex; gap:8px; align-items:center; }
+.btn-small { padding:7px 10px; border-radius:7px; font-size:12px; }
+.progress-line { color:#666; font-size:12px; margin-bottom:8px; min-height:16px; }
 .log-line { padding: 1px 0; }
 .log-time { color: #6a9955; margin-right: 8px; }
 .log-ok { color: #4ec9b0; }
@@ -1430,7 +1593,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
 <div class="header">
     <div><h1>WRF 任务跟踪</h1><p>参数检查 · 超算模拟 · 下载结果 · 生成可视化</p></div>
     <div class="header-actions">
-        <a class="btn btn-secondary" href="/config">返回配置页面</a>
+        <a class="btn btn-secondary" id="headerRetryConfig" href="/config">返回配置页面</a>
         <a class="btn btn-secondary" href="/">返回首页</a>
     </div>
 </div>
@@ -1456,12 +1619,19 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
             <div class="actions">
                 <button class="btn btn-danger" id="cancelBtn" onclick="cancelTask()">结束任务</button>
                 <a class="btn btn-primary" id="resultBtn" style="display:none;" href="/">查看结果</a>
-                <a class="btn btn-secondary" href="/config">返回配置页面</a>
+                <a class="btn btn-secondary" id="actionRetryConfig" href="/config">返回配置页面</a>
                 <a class="btn btn-secondary" href="/">返回首页</a>
             </div>
         </div>
         <div class="card">
-            <h2 style="font-size:16px;margin-bottom:10px;">运行日志</h2>
+            <div class="log-toolbar">
+                <h2 style="font-size:16px;">运行日志</h2>
+                <div class="log-tools">
+                    <button class="btn btn-secondary btn-small" id="refreshToggle" onclick="toggleRefresh()">暂停刷新</button>
+                </div>
+            </div>
+            <div class="log-tabs" id="logTabs"></div>
+            <div class="progress-line" id="progressLine"></div>
             <div class="terminal" id="terminal"></div>
         </div>
     </div>
@@ -1483,7 +1653,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-
         <p id="finalMessage"></p>
         <div class="final-modal-actions">
             <a class="btn btn-primary" id="finalResultBtn" href="/" style="display:none;">查看结果</a>
-            <a class="btn btn-secondary" href="/config">返回配置页面</a>
+            <a class="btn btn-secondary" id="modalRetryConfig" href="/config">返回配置页面</a>
             <a class="btn btn-secondary" href="/">返回首页</a>
         </div>
     </div>
@@ -1495,6 +1665,9 @@ const STEP_ICONS = ['准备','WPS','WRF','下载','生成','完成'];
 let task = null;
 let es = null;
 let finalAlertShown = false;
+let activeLogSource = 'summary';
+let refreshPaused = false;
+const LOG_SOURCE_LABELS = {summary:'摘要', data:'数据', wps:'WPS', wrf:'WRF', diagnostic:'诊断', all:'全部'};
 
 function statusLabel(status) {
     return {pending:'等待中',running:'运行中',password:'等待密码',done:'已完成',error:'失败',cancelled:'已取消'}[status] || status;
@@ -1504,6 +1677,7 @@ function normalizedStatus(t) {
     return t ? t.status : 'pending';
 }
 function renderTask(t) {
+    if (refreshPaused) return;
     task = t;
     const status = normalizedStatus(t);
     document.getElementById('taskId').textContent = t.display_id || TASK_ID;
@@ -1521,20 +1695,77 @@ function renderTask(t) {
         resultBtn.style.display = 'none';
     }
     renderSteps(t);
-    renderLogs(t.logs || []);
+    renderLogTabs(t);
+    renderLogsForSource(t);
     renderParams(t.params_summary || {});
     if (['done','error','cancelled'].includes(t.status)) {
         if (es) es.close();
         showFinalAlert(t);
     }
 }
+function renderLogTabs(t) {
+    const tabs = ['summary','data','wps','wrf','diagnostic','all'];
+    const sources = t.log_sources || {};
+    if (activeLogSource !== 'all' && activeLogSource !== 'summary' && !(sources[activeLogSource] || []).length) {
+        activeLogSource = 'summary';
+    }
+    document.getElementById('logTabs').innerHTML = tabs.map(key => {
+        const count = key === 'summary' ? (t.logs || []).length : key === 'all' ? countAllLogs(t) : (sources[key] || []).length;
+        const cls = key === activeLogSource ? 'log-tab active' : 'log-tab';
+        return `<button class="${cls}" onclick="setLogSource('${key}')">${LOG_SOURCE_LABELS[key]} ${count ? count : ''}</button>`;
+    }).join('');
+}
+function countAllLogs(t) {
+    const sources = t.log_sources || {};
+    const seen = new Set();
+    let count = 0;
+    Object.values(sources).forEach(list => (list || []).forEach(item => {
+        const key = `${item.time || ''}|${item.text || ''}|${item.source || ''}`;
+        if (!seen.has(key)) { seen.add(key); count++; }
+    }));
+    return Math.max(count, (t.logs || []).length);
+}
+function setLogSource(source) {
+    activeLogSource = source;
+    if (task) {
+        renderLogTabs(task);
+        renderLogsForSource(task);
+    }
+}
+function toggleRefresh() {
+    refreshPaused = !refreshPaused;
+    document.getElementById('refreshToggle').textContent = refreshPaused ? '继续刷新' : '暂停刷新';
+    if (!refreshPaused) fetchTask().catch(()=>{});
+}
+function logsForSource(t) {
+    if (activeLogSource === 'summary') return t.logs || [];
+    const sources = t.log_sources || {};
+    if (activeLogSource !== 'all') return sources[activeLogSource] || [];
+    const merged = [];
+    const seen = new Set();
+    Object.values(sources).forEach(list => (list || []).forEach(item => {
+        const key = `${item.time || ''}|${item.text || ''}|${item.source || ''}`;
+        if (!seen.has(key)) { seen.add(key); merged.push(item); }
+    }));
+    return merged.length ? merged : (t.logs || []);
+}
+function renderLogsForSource(t) {
+    const progress = document.getElementById('progressLine');
+    const countText = t.wrfout_counts ? Object.entries(t.wrfout_counts).map(([k,v])=>`${k}:${v}`).join(' · ') : '';
+    progress.textContent = [t.progress_message || t.log || '', countText ? `输出文件 ${countText}` : ''].filter(Boolean).join(' | ');
+    renderLogs(logsForSource(t));
+}
 function renderParams(summary) {
     const box = document.getElementById('paramSummary');
     if (!summary || !Object.keys(summary).length) { box.textContent = '暂无参数'; return; }
     const domains = (summary.domains || []).map(d => `<span class="domain-pill">${d.id}: dx=${d.dx}m, ${d.e_we}×${d.e_sn}</span>`).join('');
+    const gfs = summary.gfs ? `<div class="param-row"><span>GFS Cycle</span><strong>${summary.gfs.cycle || '-'}</strong></div><div class="param-row"><span>任务所需 GFS</span><strong>${summary.gfs.forecast_range || '-'} / ${summary.gfs.interval_hours || '-'}小时 / ${summary.gfs.file_count || 0} 个文件</strong></div><div class="param-row"><span>72小时预取</span><strong>${summary.gfs.prefetch_range || '-'} / ${summary.gfs.prefetch_file_count || 0} 个文件</strong></div>` : '';
     box.innerHTML = `
+        <div class="param-row"><span>执行方式</span><strong>${summary.execution_mode || '-'}</strong></div>
         <div class="param-row"><span>数据源</span><strong>${summary.data_source || '-'}</strong></div>
         <div class="param-row"><span>时间</span><strong>${summary.time_range || '-'}</strong></div>
+        ${gfs}
+        <div class="param-row"><span>同化方案</span><strong>${summary.assimilation || '关闭'}</strong></div>
         <div class="param-row"><span>中心点</span><strong>${summary.center || '-'}</strong></div>
         <div class="param-row"><span>嵌套层</span><strong>${summary.max_dom || '-'}</strong></div>
         <div>${domains}</div>
@@ -1556,6 +1787,7 @@ function renderSteps(t) {
 }
 function renderLogs(logs) {
     const term = document.getElementById('terminal');
+    const nearBottom = term.scrollHeight - term.scrollTop - term.clientHeight < 24;
     if (!logs.length) { term.textContent = '暂无日志'; return; }
     term.innerHTML = logs.map(l => {
         let cls = 'log-line';
@@ -1563,9 +1795,10 @@ function renderLogs(logs) {
         if (text.startsWith('[错误') || text.startsWith('[ERROR')) cls += ' log-err';
         else if (text.startsWith('[成功') || text.startsWith('[系统]')) cls += ' log-ok';
         else if (text.startsWith('[轮询') || text.startsWith('[下载')) cls += ' log-warn';
-        return `<div class="${cls}"><span class="log-time">${l.time || ''}</span>${text}</div>`;
+        const source = l.source && activeLogSource === 'all' ? `<span class="log-time">[${l.source}]</span>` : '';
+        return `<div class="${cls}"><span class="log-time">${l.time || ''}</span>${source}${text}</div>`;
     }).join('');
-    term.scrollTop = term.scrollHeight;
+    if (nearBottom) term.scrollTop = term.scrollHeight;
 }
 function showFinalAlert(t) {
     if (finalAlertShown) return;
@@ -1624,6 +1857,11 @@ async function cancelTask() {
     renderTask(Object.assign({}, task || {}, {id:TASK_ID, status:'cancelled'}));
 }
 window.addEventListener('DOMContentLoaded', async () => {
+    const retryUrl = '/config?retry_task=' + encodeURIComponent(TASK_ID);
+    ['headerRetryConfig', 'actionRetryConfig', 'modalRetryConfig'].forEach(id => {
+        const link = document.getElementById(id);
+        if (link) link.href = retryUrl;
+    });
     try {
         await fetchTask();
         if (!['done','error','cancelled'].includes(task.status)) startStream();
@@ -1653,6 +1891,80 @@ def params_equal(a, b, keys=None):
 VIZ_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
+# 页面始终展示同一条任务链路；运行环境内部可以有更多子步骤（例如
+# workspace），但不能让本机与超算显示两套不同的阶段名称。
+TASK_STAGE_STEPS = {
+    "prepare": 0,
+    "data": 0,
+    "workspace": 0,
+    "wps": 1,
+    "wrf": 2,
+    "hpc_run": 2,  # 兼容已存在的任务记录
+    "download": 3,
+    "viz": 4,
+    "done": 5,
+}
+
+
+def _update_task_stage(task, stage, log=""):
+    """按统一阶段契约更新页面进度。"""
+    _update_step(task, TASK_STAGE_STEPS.get(stage, 0), stage, log=log)
+
+
+def _expected_wrfout_count(params):
+    """当前 namelist 按小时输出，返回每个域至少应有的输出数量。"""
+    start_dt, end_dt = params_to_dt_range(params)
+    return int((end_dt - start_dt).total_seconds() / 3600) + 1
+
+
+def _validate_wrfout_outputs(params, wrfout_dir):
+    """验证所有嵌套域的输出完整性，并返回各域文件列表。"""
+    expected_count = _expected_wrfout_count(params)
+    outputs = {}
+    missing = []
+    for domain_id in task_domain_levels(params):
+        files = _filter_wrfout_files(wrfout_dir, domain_id, *params_to_dt_range(params))
+        outputs[domain_id] = files
+        if len(files) < expected_count:
+            missing.append(f"{domain_id}: {len(files)}/{expected_count}")
+    if missing:
+        raise RuntimeError("WRF 输出不完整（" + "，".join(missing) + "）")
+    return outputs
+
+
+def _record_wrfout_counts(task, outputs, params):
+    expected_count = _expected_wrfout_count(params)
+    with tasks_lock:
+        task["wrfout_counts"] = {
+            domain_id: f"{len(files)}/{expected_count}"
+            for domain_id, files in outputs.items()
+        }
+
+
+def _finalize_task_outputs(task, params, wrfout_dir, runtime_label):
+    """两种运行环境共用的输出校验、可视化及完成处理。"""
+    _append_log(task, f"[结果] 正在校验 {runtime_label} WRF 输出完整性...")
+    outputs = _validate_wrfout_outputs(params, wrfout_dir)
+    _record_wrfout_counts(task, outputs, params)
+    counts = ", ".join(f"{domain_id}: {len(files)} 个" for domain_id, files in outputs.items())
+    _append_log(task, f"[结果] WRF 输出校验通过（{counts}）")
+    _update_task_stage(task, "viz", log="正在生成可视化结果...")
+    viz_name = wrfout_tag(params)
+    start_dt, end_dt = params_to_dt_range(params)
+    run_viz_export(viz_name, start_dt=start_dt, end_dt=end_dt,
+                   wrfout_dir=str(wrfout_dir),
+                   ref_lat=params["ref_lat"], ref_lon=params["ref_lon"], params=params)
+    _append_log(task, f"[结果] 可视化生成完成: /visualize/{viz_name}")
+    _append_log(task, f"[结果] WRF 原始输出已保留: {wrfout_dir}")
+    with tasks_lock:
+        task["viz_url"] = f"/visualize/{viz_name}"
+        details = task.setdefault("runtime_details", {})
+        details["output_runtime"] = runtime_label
+        details["viz_name"] = viz_name
+        details["wrfout_dir"] = str(wrfout_dir)
+    _finish_task(task)
+
+
 def resolve_viz_dir(viz_id):
     """校验并解析 outdata/viz 下的单层可视化目录。"""
     if not viz_id or not VIZ_ID_RE.fullmatch(viz_id):
@@ -1674,10 +1986,26 @@ def task_public_snapshot(task_id, task):
         for key in [
             "start_year", "start_month", "start_day", "start_hour",
             "end_year", "end_month", "end_day", "end_hour",
-            "ref_lat", "ref_lon", "data_source", "max_dom",
+            "ref_lat", "ref_lon", "execution_mode", "data_source", "max_dom",
+            "gfs_cache_mode", "gfs_cycle_date", "gfs_cycle_hour", "gfs_forecast_hours",
+            "gfs_required_forecast_hours", "gfs_prefetch_forecast_hours",
         ]
         if key in params
     }
+    for key in [
+        "physics_preset", "gfs_file_interval_hours", "assimilation_scheme",
+        "mp_physics", "cu_physics", "ra_lw_physics", "ra_sw_physics",
+        "bl_pbl_physics", "sf_sfclay_physics", "sf_surface_physics",
+        "sf_urban_physics", "num_soil_layers", "num_land_cat", "radt",
+        "num_metgrid_levels",
+    ]:
+        if key in params:
+            safe_params[key] = params[key]
+    for level in range(1, 5):
+        for field in ["dx", "dy", "e_we", "e_sn", "grid_ratio", "i_parent_start", "j_parent_start"]:
+            key = f"{field}_d0{level}"
+            if key in params:
+                safe_params[key] = params[key]
     status = task.get("status", "pending")
     public_status = "password" if task.get("needs_password") and status not in {"done", "error", "cancelled"} else status
     return {
@@ -1690,10 +2018,21 @@ def task_public_snapshot(task_id, task):
         "stage_status": task.get("stage_status", {}),
         "remote_error_summary": task.get("remote_error_summary", ""),
         "upload_method": task.get("upload_method", ""),
+        "runtime_details": task.get("runtime_details", {}),
         "current_step": task.get("current_step", 0),
         "needs_password": bool(task.get("needs_password")),
         "log": task.get("log", ""),
         "logs": task.get("logs", []),
+        "log_sources": task.get("log_sources", {}),
+        "progress_message": task.get("progress_message", task.get("log", "")),
+        "wrfout_counts": task.get("wrfout_counts", {}),
+        "gfs_total_count": task.get("gfs_total_count", 0),
+        "gfs_downloaded_count": task.get("gfs_downloaded_count", 0),
+        "gfs_uploaded_count": task.get("gfs_uploaded_count", 0),
+        "gfs_verified_count": task.get("gfs_verified_count", 0),
+        "gfs_remote_reused_count": task.get("gfs_remote_reused_count", 0),
+        "gfs_required_total_count": task.get("gfs_required_total_count", 0),
+        "gfs_prefetch_total_count": task.get("gfs_prefetch_total_count", 0),
         "viz_url": task.get("viz_url", ""),
         "error": task.get("error"),
         "params": safe_params,
@@ -1745,7 +2084,8 @@ def task_params_summary(params):
             "i_parent_start": int(params.get(f"i_parent_start_d0{i}", 1 if i == 1 else 0) or 0),
             "j_parent_start": int(params.get(f"j_parent_start_d0{i}", 1 if i == 1 else 0) or 0),
         })
-    return {
+    summary = {
+        "execution_mode": "本地 Mac" if params.get("execution_mode") == "local" else "超算",
         "data_source": params.get("data_source", "era5").upper(),
         "time_range": (
             f"{params['start_year']}-{params['start_month']:02d}-{params['start_day']:02d} {params.get('start_hour', 0):02d}:00"
@@ -1761,6 +2101,21 @@ def task_params_summary(params):
             "surface": params.get("sf_surface_physics"),
         },
     }
+    if params.get("data_source") == "gfs":
+        hours = [int(h) for h in params.get("gfs_required_forecast_hours", params.get("gfs_forecast_hours", []))]
+        prefetch_hours = [int(h) for h in params.get("gfs_prefetch_forecast_hours", hours)]
+        summary["gfs"] = {
+            "mode": params.get("gfs_cache_mode", ""),
+            "cycle": f"{params.get('gfs_cycle_date', '')}/{params.get('gfs_cycle_hour', '')}Z",
+            "forecast_range": f"f{hours[0]:03d} ~ f{hours[-1]:03d}" if hours else "",
+            "interval_hours": int(params.get("gfs_file_interval_hours", GFS_DEFAULT_FILE_INTERVAL_HOURS) or GFS_DEFAULT_FILE_INTERVAL_HOURS),
+            "file_count": len(hours),
+            "prefetch_range": f"f{prefetch_hours[0]:03d} ~ f{prefetch_hours[-1]:03d}" if prefetch_hours else "",
+            "prefetch_file_count": len(prefetch_hours),
+        }
+    scheme = params.get("assimilation_scheme", "off")
+    summary["assimilation"] = ASSIMILATION_SCHEMES.get(scheme, ASSIMILATION_SCHEMES["off"])["label"]
+    return summary
 
 
 def build_task_config(task_id, params):
@@ -1805,7 +2160,9 @@ def build_task_config(task_id, params):
         "max_dom": int(params.get("max_dom", 1) or 1),
         "domains": domains,
         "physics": {
-            "num_metgrid_levels": int(params.get("num_metgrid_levels", 38) or 38),
+            # WPS 的标准 GFS Vtable 输出固定为 34 个气压层；若这里保留
+            # ERA5 的 38，会让 real.exe 因输入维度不一致而退出。
+            "num_metgrid_levels": 34 if params.get("data_source") == "gfs" else int(params.get("num_metgrid_levels", 38) or 38),
             "mp_physics": int(params.get("mp_physics", 8) or 8),
             "cu_physics": int(params.get("cu_physics", 0) or 0),
             "ra_lw_physics": int(params.get("ra_lw_physics", 4) or 4),
@@ -1818,11 +2175,27 @@ def build_task_config(task_id, params):
             "num_land_cat": int(params.get("num_land_cat", 21) or 21),
             "radt": int(params.get("radt", 5) or 5),
         },
+        "assimilation": {
+            "scheme": params.get("assimilation_scheme", "off"),
+            "params": ASSIMILATION_SCHEMES.get(params.get("assimilation_scheme", "off"), ASSIMILATION_SCHEMES["off"]),
+        },
         "gfs_cache": {
-            "mode": "global_cycle_fhour",
+            "mode": params.get("gfs_cache_mode", "global_cycle_fhour"),
+            "gfs_cycle_date": params.get("gfs_cycle_date"),
+            "gfs_cycle_hour": params.get("gfs_cycle_hour"),
+            "gfs_forecast_hours": params.get("gfs_forecast_hours", []),
+            "gfs_required_forecast_hours": params.get("gfs_required_forecast_hours", params.get("gfs_forecast_hours", [])),
+            "gfs_prefetch_forecast_hours": params.get("gfs_prefetch_forecast_hours", []),
+            "gfs_file_interval_hours": int(params.get("gfs_file_interval_hours", GFS_DEFAULT_FILE_INTERVAL_HOURS) or GFS_DEFAULT_FILE_INTERVAL_HOURS),
+            "download_workers": int(params.get("gfs_download_workers", GFS_DOWNLOAD_WORKERS) or GFS_DOWNLOAD_WORKERS),
+            "upload_workers": int(params.get("gfs_upload_workers", GFS_UPLOAD_WORKERS) or GFS_UPLOAD_WORKERS),
+            "gfs_cycle_source": params.get("gfs_cycle_source", ""),
+            "manifest": "manifest.json",
         },
         "output": {
-            "task_tag": wrfout_tag(params),
+            # task_id 在提交完成时已冻结；后续 GFS 可用性探测可能补充或
+            # 调整 params，不能因此改变远端工作目录和结果目录名称。
+            "task_tag": task_id,
         },
     }
 
@@ -2007,6 +2380,11 @@ def wrfout_dir_for_params(params):
     return WRFOUT_DIR / wrfout_tag(params)
 
 
+def task_result_dir(task, params):
+    """返回任务提交时冻结的结果目录，兼容没有 display_id 的旧调用。"""
+    return WRFOUT_DIR / (task.get("display_id") or task_display_id(params))
+
+
 def local_wrfout_covers(params):
     """检查本地 wrfout 文件是否已覆盖请求的时间范围和区域（精确匹配）。
     返回 (covered: bool, viz_name: str)。"""
@@ -2126,6 +2504,14 @@ def find_local_coverage(params):
 
 
 import base64 as b64
+
+
+def terminal_base64_payload(data, line_length=76):
+    """生成适合交互式 SSH 终端的 Base64 文本，避免单行超过 PTY 缓冲上限。"""
+    if line_length < 4 or line_length % 4:
+        raise ValueError("Base64 行长度必须是不小于 4 的 4 的倍数")
+    encoded = b64.b64encode(data).decode("ascii")
+    return "\n".join(encoded[i:i + line_length] for i in range(0, len(encoded), line_length)) + "\n"
 
 
 # === HPC 异常类 ===
@@ -2338,6 +2724,163 @@ class HpcSession:
         self._log("  · 上传方式: base64")
         encoded = b64.b64encode(data).decode("ascii")
         return self._send_base64(encoded, remote_path, fname, fsize, expected_sha256)
+
+    def put_large_file(self, local_path, remote_path, *, chunk_size=GFS_UPLOAD_CHUNK_SIZE, lock_owner=None):
+        """通过当前 SSH 会话分块上传大文件，支持远端 .tmp 断点续传。"""
+        local_path = Path(local_path)
+        fname = local_path.name
+        fsize = local_path.stat().st_size
+        expected_sha256 = gfs_file_sha256(local_path)
+
+        self._log(f"  ↑ 上传大文件 {fname} → {self.HOST}:{remote_path} ({fsize} bytes)")
+
+        if not self.is_alive:
+            self._reconnect()
+
+        prep = self._prepare_remote_file(remote_path)
+        if prep["returncode"] != 0:
+            return prep
+
+        q_remote = self._quote_remote_path(remote_path)
+        remote_tmp = f"{remote_path}.tmp"
+        q_tmp = self._quote_remote_path(remote_tmp)
+        remote_lock = f"{remote_tmp}.lock"
+        q_lock = self._quote_remote_path(remote_lock)
+        q_heartbeat = self._quote_remote_path(f"{remote_lock}/heartbeat")
+        lock_owner = lock_owner or f"{uuid.uuid4().hex[:12]}:{fname}"
+        lock_acquired = False
+        preserve_lock = False
+        deadline = time.monotonic() + GFS_REMOTE_LOCK_WAIT_SECONDS
+        wait_logged = False
+        while time.monotonic() < deadline:
+            lock_cmd = (
+                f"if [ -d {q_lock} ]; then "
+                f"owner=$(cat {q_lock}/owner 2>/dev/null || true); "
+                f"if [ \"$owner\" = {shlex.quote(lock_owner)} ]; then touch {q_heartbeat}; echo LOCKED_RECLAIMED; "
+                f"else last=$(stat -c %Y {q_heartbeat} 2>/dev/null || stat -c %Y {q_lock} 2>/dev/null || echo 0); "
+                f"now=$(date +%s); "
+                f"if [ $((now-last)) -gt {GFS_REMOTE_LOCK_STALE_SECONDS} ]; then rm -rf {q_lock}; echo STALE_CLEARED; fi; fi; "
+                f"fi; "
+                f"if mkdir {q_lock} 2>/dev/null; then "
+                f"printf '%s\\n' {shlex.quote(lock_owner)} > {q_lock}/owner; touch {q_heartbeat}; echo LOCKED; "
+                f"elif [ -d {q_lock} ]; then :; else echo BUSY; fi"
+            )
+            lock_result = self.execute(lock_cmd, timeout=30)
+            lock_output = lock_result.get("stdout", "") or ""
+            if "LOCKED" in lock_output:
+                lock_acquired = True
+                if "LOCKED_RECLAIMED" in lock_output:
+                    self._log(f"  · 已接管本任务遗留上传锁: {fname}")
+                break
+            if "STALE_CLEARED" in lock_output:
+                self._log(f"  · 已回收陈旧上传锁: {fname}")
+            if not wait_logged:
+                self._log(f"  · 等待其它任务上传同一 GFS 文件: {fname}")
+                wait_logged = True
+            time.sleep(2)
+        if not lock_acquired:
+            return {"returncode": 1, "stderr": f"等待远端文件锁超时: {fname}"}
+        try:
+            # 等待锁期间其它任务可能已经完成上传，必须重新检查正式文件。
+            completed = self.execute(f"test -s {q_remote} && wc -c < {q_remote} && sha256sum {q_remote}", timeout=60)
+            completed_raw = completed.get("stdout", "") or ""
+            completed_size = re.search(r"(\d+)", completed_raw)
+            completed_sha = re.search(r"\b([0-9a-fA-F]{64})\b", completed_raw)
+            if (completed_size and completed_sha and int(completed_size.group(1)) == fsize
+                    and completed_sha.group(1).lower() == expected_sha256):
+                self._log(f"  ✓ {fname} 已由其它任务上传并校验通过")
+                return {"returncode": 0, "stderr": "", "method": "remote-cache", "remote_size": fsize, "remote_sha256": expected_sha256}
+
+            existing = self.execute(f"test -f {q_tmp} && wc -c < {q_tmp} || true", timeout=30)
+            size_match = re.search(r"(\d+)", existing.get("stdout", "") or "")
+            offset = int(size_match.group(1)) if size_match else 0
+            if offset > fsize:
+                self._log(f"  · 远端断点超长，重新上传: {fname} ({offset}/{fsize} bytes)")
+                self.execute(f"rm -f {q_tmp}", timeout=30)
+                offset = 0
+            if offset == fsize:
+                partial = self._verify_remote_file(remote_tmp, fname, fsize, expected_sha256)
+                if partial["returncode"] == 0:
+                    move = self.execute(f"mv {q_tmp} {q_remote}", timeout=120)
+                    if move.get("returncode") == 0:
+                        partial["method"] = "ssh-session-resumed"
+                        return partial
+                self._log(f"  · 远端同尺寸断点校验失败，重新上传: {fname}")
+                self.execute(f"rm -f {q_tmp}", timeout=30)
+                offset = 0
+            if offset:
+                self._log(f"  · 续传远端断点: {fname} ({offset}/{fsize} bytes)")
+            total_chunks = max(1, ((fsize - offset) + chunk_size - 1) // chunk_size)
+            self._log(f"  · 上传方式: ssh-session-chunked (块大小 {chunk_size // 1024} KiB)")
+            prep_marker = "___LPUT_READY_%s___" % uuid.uuid4().hex[:8]
+            self._child.sendline(f"stty -echo; test -f {q_tmp} || : > {q_tmp}; echo {prep_marker}")
+            idx = self._child.expect_exact([prep_marker, pexpect.EOF, pexpect.TIMEOUT], timeout=30)
+            if idx != 0:
+                preserve_lock = True
+                self.close()
+                return {"returncode": 1, "stderr": "大文件上传准备失败", "retryable": True}
+            try:
+                self._wait_prompt(timeout=10)
+            except pexpect.TIMEOUT:
+                pass
+
+            with open(local_path, "rb") as fh:
+                fh.seek(offset)
+                for i in range(total_chunks):
+                    data = fh.read(chunk_size)
+                    if not data:
+                        break
+                    encoded = terminal_base64_payload(data)
+                    marker = "___LPUT_CHUNK_%s___" % uuid.uuid4().hex[:8]
+                    delimiter = "B64_%s" % uuid.uuid4().hex
+                    self._send_all(
+                        f"base64 -d >> {q_tmp} <<'{delimiter}'\n"
+                        f"{encoded}\n"
+                        f"{delimiter}\n"
+                        f"echo {marker}\n"
+                    )
+                    idx = self._child.expect_exact([marker, pexpect.EOF, pexpect.TIMEOUT], timeout=180)
+                    if idx != 0:
+                        preserve_lock = True
+                        self._log(f"  ✗ 大文件 chunk {i + 1}/{total_chunks} 写入失败，保留远端断点")
+                        # 远端 shell 可能仍在读取 here-document，不能继续向该 PTY 发送命令。
+                        self.close()
+                        return {"returncode": 1, "stderr": f"chunk {i + 1} 写入失败", "retryable": True}
+                    try:
+                        self._wait_prompt(timeout=10)
+                    except pexpect.TIMEOUT:
+                        pass
+                    if i == 0 or i == total_chunks - 1 or (i + 1) % 5 == 0:
+                        sent = min(fsize, offset + (i + 1) * chunk_size)
+                        self._log(f"    chunk {i + 1}/{total_chunks} ({sent}/{fsize} bytes)")
+                    self.execute(f"touch {q_heartbeat}", timeout=30)
+
+            self._child.sendline("stty echo")
+            verify = self._verify_remote_file(remote_tmp, fname, fsize, expected_sha256)
+            if verify["returncode"] != 0:
+                self._log(f"  ✗ {fname} 远端校验失败，保留远端断点")
+                return verify
+
+            move = self.execute(f"mv {q_tmp} {q_remote}", timeout=120)
+            if move.get("returncode") != 0:
+                return {"returncode": 1, "stderr": "远端临时文件替换失败"}
+            verify["method"] = "ssh-session-chunked"
+            self._log(f"  ✓ {fname} 传输完成 (ssh-session-chunked)")
+            return verify
+        except (pexpect.TIMEOUT, pexpect.EOF, HpcTimeoutError):
+            preserve_lock = True
+            self.close()
+            self._log(f"  ✗ 大文件上传超时: {fname}")
+            return {"returncode": 1, "stderr": "大文件上传超时", "retryable": True}
+        except Exception as e:
+            self._log(f"  ✗ 大文件上传异常: {fname}")
+            return {"returncode": 1, "stderr": str(e)}
+        finally:
+            if lock_acquired and not preserve_lock and self.is_alive:
+                try:
+                    self.execute(f"rm -f {q_lock}/owner {q_heartbeat}; rmdir {q_lock} 2>/dev/null || true", timeout=30)
+                except Exception as e:
+                    self._log(f"  ! 上传锁释放失败: {fname} ({e})")
 
     def put_text_as_file(self, content, remote_path):
         """将 Python 字符串直接创建为超算上的文件（base64 编码）。
@@ -2582,6 +3125,22 @@ class HpcSession:
         """等待 shell 提示符出现。返回 pexpect 匹配索引。"""
         return self._child.expect_exact(self.SHELL_PROMPTS, timeout=timeout)
 
+    def _send_all(self, text, write_size=8192):
+        """将完整文本写入 PTY；pexpect.send() 可能只写入部分字节。"""
+        if not self.is_alive:
+            raise HpcConnectionError("SSH 会话已断开")
+        original_delay = self._child.delaybeforesend
+        self._child.delaybeforesend = None
+        try:
+            offset = 0
+            while offset < len(text):
+                written = self._child.send(text[offset:offset + write_size])
+                if not written:
+                    raise HpcConnectionError("SSH PTY 写入中断")
+                offset += written
+        finally:
+            self._child.delaybeforesend = original_delay
+
     def _reconnect(self, max_retries=3):
         """自动重连。SSH 断开时透明重建连接，最多重试 max_retries 次。"""
         for attempt in range(1, max_retries + 1):
@@ -2634,6 +3193,598 @@ def time_sig(params):
     return hashlib.md5("|".join(names).encode()).hexdigest()[:12]
 
 
+def gfs_cycle_for_params(params):
+    if params.get("gfs_cycle_date") and params.get("gfs_cycle_hour"):
+        return str(params["gfs_cycle_date"]), f"{int(params['gfs_cycle_hour']):02d}"
+    start = datetime(params["start_year"], params["start_month"], params["start_day"], params["start_hour"])
+    cycle_hour = max(hour for hour in (0, 6, 12, 18) if start.hour >= hour)
+    return start.strftime("%Y%m%d"), f"{cycle_hour:02d}"
+
+
+def gfs_required_forecast_hours(params):
+    if params.get("gfs_required_forecast_hours"):
+        return [int(h) for h in params["gfs_required_forecast_hours"]]
+    if params.get("gfs_forecast_hours"):
+        return [int(h) for h in params["gfs_forecast_hours"]]
+    start_dt, end_dt = params_to_dt_range(params)
+    gfs_date, gfs_hour = gfs_cycle_for_params(params)
+    cycle_dt = datetime.strptime(f"{gfs_date}{gfs_hour}", "%Y%m%d%H")
+    start_fhour = max(0, int((start_dt - cycle_dt).total_seconds() // 3600))
+    end_fhour = max(start_fhour, int((end_dt - cycle_dt).total_seconds() // 3600) + 6)
+    start_fhour = (start_fhour // 3) * 3
+    end_fhour = ((end_fhour + 2) // 3) * 3
+    return list(range(start_fhour, end_fhour + 1, 3))
+
+
+def gfs_forecast_hours_for_interval(interval_hours):
+    interval = int(interval_hours or GFS_DEFAULT_FILE_INTERVAL_HOURS)
+    if interval not in (1, 3, 6, 12, 24):
+        raise ValueError("GFS 文件时间间隔仅支持 1/3/6/12/24 小时")
+    return list(range(0, GFS_AUTO_HOURS + 1, interval))
+
+
+def gfs_task_forecast_hours(params, cycle_dt=None):
+    """计算覆盖用户模拟窗口的时效，并保留 6 小时边界缓冲。"""
+    interval = int(params.get("gfs_file_interval_hours", GFS_DEFAULT_FILE_INTERVAL_HOURS) or GFS_DEFAULT_FILE_INTERVAL_HOURS)
+    start_dt, end_dt = params_to_dt_range(params)
+    cycle_dt = cycle_dt or latest_gfs_cycle_candidate()
+    duration_hours = int((end_dt - start_dt).total_seconds() // 3600)
+    if interval > duration_hours:
+        raise ValueError(f"GFS 文件间隔 {interval} 小时不能大于模拟时长 {duration_hours} 小时")
+    end_offset = int((end_dt - cycle_dt).total_seconds() // 3600)
+    if end_offset % interval:
+        raise ValueError(f"模拟结束时刻必须与 GFS {interval} 小时间隔对齐")
+    start_offset = int((start_dt - cycle_dt).total_seconds() // 3600)
+    first = (start_offset // interval) * interval
+    last = ((end_offset + 6 + interval - 1) // interval) * interval
+    if first < 0 or last > GFS_AUTO_HOURS:
+        raise ValueError("模拟时段所需 GFS 预报时效超出所选 cycle 的 f072 预取范围")
+    return list(range(first, last + 1, interval))
+
+
+def gfs_cycle_for_simulation(params, now=None):
+    """选择覆盖模拟开始时间的 cycle；历史任务取不晚于开始时间的最近 6 小时 cycle。"""
+    start_dt, _ = params_to_dt_range(params)
+    current_cycle = latest_gfs_cycle_candidate() if now is None else latest_gfs_cycle_candidate(now)
+    if start_dt >= current_cycle:
+        return current_cycle
+    cycle_hour = (start_dt.hour // 6) * 6
+    return start_dt.replace(hour=cycle_hour, minute=0, second=0, microsecond=0)
+
+
+def gfs_file_name(gfs_hour, fhour):
+    return f"gfs.t{gfs_hour}z.pgrb2.0p25.f{fhour:03d}"
+
+
+def gfs_file_urls(gfs_date, gfs_hour, fname):
+    return [
+        f"https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/gfs.{gfs_date}/{gfs_hour}/atmos/{fname}",
+        f"https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/v16.3/gfs.{gfs_date}/{gfs_hour}/atmos/{fname}",
+    ]
+
+
+def gfs_cycle_candidates(params, lookback_hours=None):
+    if params.get("gfs_cache_mode") == "auto_72h":
+        cycle_date = str(params.get("gfs_auto_date") or params.get("gfs_cycle_date") or datetime.now(timezone.utc).strftime("%Y%m%d"))
+        cycle_hour = str(params.get("gfs_cycle_hour", "00")).zfill(2)
+        try:
+            cycle_day = datetime.strptime(f"{cycle_date}{cycle_hour}", "%Y%m%d%H")
+        except ValueError:
+            cycle_day = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+        yield cycle_day.strftime("%Y%m%d"), f"{cycle_day.hour:02d}", cycle_day
+        return
+    start_dt, _ = params_to_dt_range(params)
+    lookback_hours = GFS_AVAILABILITY_LOOKBACK_HOURS if lookback_hours is None else int(lookback_hours)
+    first_hour = max(hour for hour in (0, 6, 12, 18) if start_dt.hour >= hour)
+    candidate = start_dt.replace(hour=first_hour, minute=0, second=0, microsecond=0)
+    stop = candidate - timedelta(hours=lookback_hours)
+    while candidate >= stop:
+        yield candidate.strftime("%Y%m%d"), f"{candidate.hour:02d}", candidate
+        candidate -= timedelta(hours=6)
+
+
+def gfs_url_available(url, timeout=15):
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "wrfbaidusystem/1.0"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return 200 <= response.status < 400
+
+
+def download_gfs_file(url, tmp_path, timeout=120):
+    """下载 GFS 文件；已有 .part 文件时优先用 HTTP Range 续传。"""
+    tmp_path = Path(tmp_path)
+    offset = tmp_path.stat().st_size if tmp_path.exists() else 0
+    headers = {"User-Agent": "wrfbaidusystem/1.0"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        status = getattr(response, "status", None)
+        if status is None:
+            status = response.getcode()
+        append = offset > 0 and status == 206
+        if offset and not append:
+            offset = 0
+        with open(tmp_path, "ab" if append else "wb") as out:
+            shutil.copyfileobj(response, out)
+        content_range = response.headers.get("Content-Range", "")
+        content_length = response.headers.get("Content-Length")
+    total_match = re.search(r"/(\d+)$", content_range)
+    if total_match:
+        return int(total_match.group(1))
+    return int(content_length) if content_length and not offset else None
+
+
+def latest_gfs_cycle_candidate(now=None):
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    return now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def apply_gfs_auto_72h(params, cycle_dt=None, source="auto_today_candidate"):
+    cycle_dt = cycle_dt or gfs_cycle_for_simulation(params)
+    interval_hours = int(params.get("gfs_file_interval_hours", GFS_DEFAULT_FILE_INTERVAL_HOURS) or GFS_DEFAULT_FILE_INTERVAL_HOURS)
+    prefetch_hours = gfs_forecast_hours_for_interval(interval_hours)
+    required_hours = gfs_task_forecast_hours(params, cycle_dt)
+    params.update({
+        "gfs_cache_mode": "auto_72h",
+        "gfs_cycle_date": cycle_dt.strftime("%Y%m%d"),
+        "gfs_cycle_hour": f"{cycle_dt.hour:02d}",
+        "gfs_auto_date": cycle_dt.strftime("%Y%m%d"),
+        "gfs_file_interval_hours": interval_hours,
+        "gfs_prefetch_forecast_hours": prefetch_hours,
+        "gfs_required_forecast_hours": required_hours,
+        # wrf.sh 与历史 task_config 仍使用该字段，但只包含当前任务所需文件。
+        "gfs_forecast_hours": required_hours,
+        "gfs_cycle_source": source,
+        "gfs_download_workers": GFS_DOWNLOAD_WORKERS,
+        "gfs_upload_workers": GFS_UPLOAD_WORKERS,
+    })
+    return params
+
+
+def gfs_manifest_path(params):
+    return gfs_local_cycle_dir(params) / "manifest.json"
+
+
+def gfs_file_sha256(path):
+    sha = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            sha.update(chunk)
+    return sha.hexdigest()
+
+
+def validate_gfs_file(path, expected_size=None):
+    path = Path(path)
+    if not path.exists() or path.stat().st_size <= 0:
+        raise RuntimeError(f"GFS 文件为空或不存在: {path.name}")
+    size = path.stat().st_size
+    if expected_size is not None and size != int(expected_size):
+        raise RuntimeError(f"GFS 文件大小不完整: {path.name} ({size}/{expected_size} bytes)")
+    with open(path, "rb") as fh:
+        magic = fh.read(4)
+    if magic != b"GRIB":
+        raise RuntimeError(f"GFS 文件格式异常: {path.name} 不是 GRIB 数据")
+    return {"size": size, "sha256": gfs_file_sha256(path)}
+
+
+def load_gfs_manifest(path):
+    path = Path(path)
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def remote_gfs_manifest_entries(hpc, remote_dir, task):
+    """读取远端缓存 manifest；不可用时返回空表，文件将走正常下载校验流程。"""
+    manifest_path = f"{remote_dir}/manifest.json"
+    quoted = _remote_shell_path(manifest_path)
+    result = hpc.execute(f"test -s {quoted} && cat {quoted}", timeout=30)
+    if result.get("returncode") != 0:
+        _append_log(task, "[GFS] 远端 manifest 不存在，无法直接复用未校验文件")
+        return {}
+    try:
+        manifest = json.loads(result.get("stdout", "") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        _append_log(task, "[GFS] 远端 manifest 格式异常，将重新下载并校验")
+        return {}
+    return {
+        item.get("name"): item
+        for item in manifest.get("files", [])
+        if isinstance(item, dict) and item.get("name") and item.get("size") and item.get("sha256")
+    }
+
+
+def remote_gfs_file_matches(hpc, remote_path, expected):
+    """仅在远端 manifest 提供完整期望值时信任远端缓存文件。"""
+    quoted = _remote_shell_path(remote_path)
+    result = hpc.execute(f"test -s {quoted} && wc -c < {quoted} && sha256sum {quoted}", timeout=90)
+    raw = result.get("stdout", "") or ""
+    size_match = re.search(r"(\d+)", raw)
+    sha_match = re.search(r"\b([0-9a-fA-F]{64})\b", raw)
+    return bool(
+        result.get("returncode") == 0
+        and size_match and sha_match
+        and int(size_match.group(1)) == int(expected["size"])
+        and sha_match.group(1).lower() == str(expected["sha256"]).lower()
+    )
+
+
+def write_gfs_manifest(params, files_meta):
+    manifest = {
+        "mode": params.get("gfs_cache_mode", "auto_72h"),
+        "cycle_date": params.get("gfs_cycle_date"),
+        "cycle_hour": params.get("gfs_cycle_hour"),
+        "forecast_hours": [int(h) for h in params.get("gfs_forecast_hours", [])],
+        "files": files_meta,
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    path = gfs_manifest_path(params)
+    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path, manifest
+
+
+def cleanup_gfs_local_cache(params, local_files, task):
+    """GFS 数据远端确认可用后删除本地缓存，避免大文件长期占用磁盘。"""
+    cycle_dir = gfs_local_cycle_dir(params)
+    removed = 0
+    try:
+        if cycle_dir.exists() and all(Path(path).resolve().is_relative_to(cycle_dir.resolve()) for path in local_files):
+            shutil.rmtree(cycle_dir)
+            removed = len(local_files)
+            _append_log(task, f"[GFS] 本地缓存已删除: {cycle_dir}")
+            return
+    except Exception as e:
+        _append_log(task, f"[GFS] 本地缓存目录删除失败，将尝试删除单文件: {e}")
+
+    for path in local_files:
+        try:
+            path = Path(path)
+            if path.exists():
+                path.unlink()
+                removed += 1
+        except Exception as e:
+            _append_log(task, f"[GFS] 本地文件删除失败: {Path(path).name} ({e})")
+    manifest_path = gfs_manifest_path(params)
+    try:
+        if manifest_path.exists():
+            manifest_path.unlink()
+    except Exception as e:
+        _append_log(task, f"[GFS] 本地 manifest 删除失败: {e}")
+    _append_log(task, f"[GFS] 本地 GFS 数据已删除: {removed} 个文件")
+
+
+def local_gfs_file_valid(local_path, manifest_entry=None):
+    try:
+        expected_size = manifest_entry.get("size") if manifest_entry else None
+        meta = validate_gfs_file(local_path, expected_size)
+        if manifest_entry and manifest_entry.get("sha256") and meta["sha256"] != manifest_entry["sha256"]:
+            return False, meta
+        return True, meta
+    except Exception:
+        return False, {}
+
+
+def _set_gfs_pipeline_counts(task, total=None, downloaded=None, uploaded=None, verified=None):
+    with tasks_lock:
+        if total is not None:
+            task["gfs_total_count"] = total
+        if downloaded is not None:
+            task["gfs_downloaded_count"] = downloaded
+        if uploaded is not None:
+            task["gfs_uploaded_count"] = uploaded
+        if verified is not None:
+            task["gfs_verified_count"] = verified
+        total_count = task.get("gfs_total_count", total or 0)
+        remote_reused = task.get("gfs_remote_reused_count", 0)
+        task["progress_message"] = (
+            f"GFS 远端复用 {remote_reused}/{total_count}, "
+            f"下载 {task.get('gfs_downloaded_count', 0)}/{total_count}, "
+            f"上传 {task.get('gfs_uploaded_count', 0)}/{total_count}, "
+            f"远端校验 {task.get('gfs_verified_count', 0)}/{total_count}"
+        )
+
+
+def _prepare_single_gfs_file(params, task, cache_dir, gfs_hour, fhour, manifest_entries):
+    fname = gfs_file_name(gfs_hour, fhour)
+    local_path = cache_dir / fname
+    valid, meta = local_gfs_file_valid(local_path, manifest_entries.get(fname))
+    if valid:
+        _append_log(task, f"[GFS] 复用本地缓存: {fname} ({meta['size']} bytes, sha256 {meta['sha256'][:12]})")
+        return local_path, {"forecast_hour": int(fhour), "name": fname, **meta}
+
+    urls = gfs_file_urls(params["gfs_cycle_date"], gfs_hour, fname)
+    last_error = ""
+    tmp_path = local_path.with_suffix(local_path.suffix + ".part")
+    for url in urls:
+        try:
+            if tmp_path.exists():
+                _append_log(task, f"[GFS] 续传本地断点: {fname} ({tmp_path.stat().st_size} bytes)")
+            _append_log(task, f"[GFS] 下载: {fname}")
+            expected_size = download_gfs_file(url, tmp_path)
+            meta = validate_gfs_file(tmp_path, expected_size)
+            tmp_path.replace(local_path)
+            _append_log(task, f"[GFS] 下载校验通过: {fname} ({meta['size']} bytes, sha256 {meta['sha256'][:12]})")
+            return local_path, {"forecast_hour": int(fhour), "name": fname, **meta}
+        except Exception as e:
+            last_error = str(e)
+            _append_log(task, f"[GFS] 下载未完成，保留断点: {fname} ({last_error})")
+    raise RuntimeError(f"GFS 文件下载失败: {fname} ({last_error})")
+
+
+def select_available_gfs_cycle(params, task):
+    for gfs_date, gfs_hour, cycle_dt in gfs_cycle_candidates(params):
+        current_hours = params.get("gfs_prefetch_forecast_hours") or params.get("gfs_forecast_hours") or gfs_forecast_hours_for_interval(params.get("gfs_file_interval_hours", GFS_DEFAULT_FILE_INTERVAL_HOURS))
+        probe_hour = max(int(h) for h in current_hours) if params.get("gfs_cache_mode") == "auto_72h" else 0
+        probe_name = gfs_file_name(gfs_hour, probe_hour)
+        last_error = ""
+        for url in gfs_file_urls(gfs_date, gfs_hour, probe_name):
+            try:
+                if gfs_url_available(url):
+                    if params.get("gfs_cache_mode") == "auto_72h":
+                        apply_gfs_auto_72h(params, cycle_dt, source="auto_72h_utc00")
+                        hours = params["gfs_prefetch_forecast_hours"]
+                    else:
+                        start_dt, end_dt = params_to_dt_range(params)
+                        start_fhour = max(0, int((start_dt - cycle_dt).total_seconds() // 3600))
+                        end_fhour = max(start_fhour, int((end_dt - cycle_dt).total_seconds() // 3600) + 6)
+                        start_fhour = (start_fhour // 3) * 3
+                        end_fhour = ((end_fhour + 2) // 3) * 3
+                        hours = list(range(start_fhour, end_fhour + 1, 3))
+                        params["gfs_cycle_date"] = gfs_date
+                        params["gfs_cycle_hour"] = gfs_hour
+                        params["gfs_forecast_hours"] = hours
+                        params["gfs_cycle_source"] = "auto_latest_available"
+                    _append_log(task, f"[GFS] 实际使用 GFS Cycle: {gfs_date}/{gfs_hour}Z")
+                    _append_log(task, f"[GFS] Forecast hour 范围: f{hours[0]:03d} ~ f{hours[-1]:03d}")
+                    return gfs_date, gfs_hour, hours
+            except Exception as e:
+                last_error = str(e)
+        _append_log(task, f"[GFS] 当前 00Z 数据未完整发布: {gfs_date}/{gfs_hour}Z ({last_error})")
+    if params.get("gfs_cache_mode") == "auto_72h":
+        raise RuntimeError("当前 UTC 00Z GFS 数据未完整发布，请稍后重试")
+    raise RuntimeError(f"未找到可用 GFS cycle，请稍后重试（已向前检查 {GFS_AVAILABILITY_LOOKBACK_HOURS} 小时）")
+
+
+def gfs_local_cycle_dir(params):
+    gfs_date, gfs_hour = gfs_cycle_for_params(params)
+    return GFS_LOCAL_CACHE_DIR / f"{gfs_date}{gfs_hour}"
+
+
+def gfs_remote_cycle_dir(params):
+    gfs_date, gfs_hour = gfs_cycle_for_params(params)
+    return f"~/Data/GFS/{gfs_date}{gfs_hour}"
+
+
+def ensure_gfs_remote_cache_dir(hpc, remote_dir):
+    """确认 GFS cycle 缓存路径是目录，绝不为恢复任务而删除同名远端文件。"""
+    quoted = _remote_shell_path(remote_dir)
+    if hpc.execute(f"test -d {quoted}", timeout=30).get("returncode") == 0:
+        return
+    if hpc.execute(f"test -e {quoted}", timeout=30).get("returncode") == 0:
+        raise RuntimeError(
+            f"GFS 远端缓存路径不是目录: {remote_dir}。"
+            f"请在超算上检查 `ls -ld {remote_dir}`，将同名文件改名或删除后重试。"
+        )
+    hpc.execute(f"mkdir -p {quoted}", timeout=30, check_exit_code=True)
+
+
+def remote_gfs_cache_covers_task(hpc, params, task):
+    """检查超算缓存是否已完整、可校验地覆盖当前 GFS 任务。
+
+    只信任 manifest 中声明的大小和 SHA256；无 manifest 或校验不匹配的
+    文件视为不可用，随后才允许本机下载/上传流程介入。
+    """
+    remote_dir = gfs_remote_cycle_dir(params)
+    required_hours = [int(hour) for hour in gfs_required_forecast_hours(params)]
+    _update_task_stage(task, "data", log="正在检查超算 GFS 缓存...")
+    _append_log(task, f"[GFS] 优先检查超算缓存: {remote_dir}")
+    _set_gfs_pipeline_counts(task, total=len(required_hours), downloaded=0, uploaded=0, verified=0)
+    manifest_entries = remote_gfs_manifest_entries(hpc, remote_dir, task)
+    valid = 0
+    missing = []
+    for hour in required_hours:
+        name = gfs_file_name(gfs_cycle_for_params(params)[1], hour)
+        expected = manifest_entries.get(name)
+        if expected and remote_gfs_file_matches(hpc, f"{remote_dir}/{name}", expected):
+            valid += 1
+            _append_log(task, f"[GFS] 超算缓存校验通过: {name}")
+        else:
+            missing.append(name)
+    with tasks_lock:
+        task["gfs_remote_reused_count"] = valid
+    _set_gfs_pipeline_counts(task, verified=valid)
+    if not missing:
+        _append_log(task, f"[GFS] 超算缓存完整且校验通过: {valid}/{len(required_hours)}，跳过本机下载和上传")
+        return True
+    _append_log(task, f"[GFS] 超算缓存不完整或校验失败: {valid}/{len(required_hours)}，缺少 {len(missing)} 个文件")
+    for name in missing[:6]:
+        _append_log(task, f"[GFS] 待补充: {name}")
+    return False
+
+
+def ensure_gfs_local_cache(params, task):
+    """在本地下载/复用完整 GFS 全球文件，供本机 WRF 直接读取。"""
+    if params.get("gfs_cache_mode") == "auto_72h" or not params.get("gfs_cycle_date") or not params.get("gfs_forecast_hours"):
+        select_available_gfs_cycle(params, task)
+    gfs_date, gfs_hour = gfs_cycle_for_params(params)
+    cache_dir = gfs_local_cycle_dir(params)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    files = []
+    files_meta = []
+    existing_manifest = load_gfs_manifest(gfs_manifest_path(params))
+    manifest_entries = {
+        item.get("name"): item
+        for item in existing_manifest.get("files", [])
+        if isinstance(item, dict) and item.get("name")
+    }
+    _append_log(task, f"[GFS] 本地缓存目录: {cache_dir}")
+    _append_log(task, "[GFS] 本机模式：文件只保存在本地缓存，不执行超算上传")
+    for fhour in gfs_required_forecast_hours(params):
+        local_path, file_meta = _prepare_single_gfs_file(params, task, cache_dir, gfs_hour, fhour, manifest_entries)
+        files.append(local_path)
+        files_meta.append(file_meta)
+    manifest_path, _manifest = write_gfs_manifest(params, files_meta)
+    _append_log(task, f"[GFS] 本地 manifest 已生成: {manifest_path.name} ({len(files_meta)} 个文件)")
+    _append_log(task, f"[GFS] 本机 GFS 数据准备完成: {len(files_meta)} 个文件")
+    return files
+
+
+def upload_gfs_files_to_hpc(params, task, password, hpc, forecast_hours=None, cleanup=True):
+    """并行下载并通过独立 SSH 会话上传 GFS 预取文件。"""
+    # 调用方已完成超算缓存预检并选择了可用 cycle；此处不得再次联网选择，
+    # 否则会违背“先检查超算数据、再决定下载上传”的任务顺序。
+    if not params.get("gfs_cycle_date") or not params.get("gfs_forecast_hours"):
+        select_available_gfs_cycle(params, task)
+    gfs_date, gfs_hour = gfs_cycle_for_params(params)
+    cache_dir = gfs_local_cycle_dir(params)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    required_hours = gfs_required_forecast_hours(params)
+    prefetch_hours = [int(h) for h in params.get("gfs_prefetch_forecast_hours", required_hours)]
+    # 任务所需文件优先，剩余文件作为缓存预取。
+    forecast_hours = list(dict.fromkeys(forecast_hours if forecast_hours is not None else required_hours + prefetch_hours))
+    existing_manifest = load_gfs_manifest(gfs_manifest_path(params))
+    manifest_entries = {
+        item.get("name"): item
+        for item in existing_manifest.get("files", [])
+        if isinstance(item, dict) and item.get("name")
+    }
+    remote_dir_for_wrf = gfs_remote_cycle_dir(params)
+    _append_log(task, f"[GFS] 本地缓存目录: {cache_dir}")
+    _append_log(task, f"[GFS] 远端缓存目录: {remote_dir_for_wrf}")
+    ensure_gfs_remote_cache_dir(hpc, remote_dir_for_wrf)
+    total = len(forecast_hours)
+    _set_gfs_pipeline_counts(task, total=total, downloaded=0, uploaded=0, verified=0)
+    with tasks_lock:
+        task["gfs_required_total_count"] = len(required_hours)
+        task["gfs_prefetch_total_count"] = len(forecast_hours)
+    remote_manifest_entries = remote_gfs_manifest_entries(hpc, remote_dir_for_wrf, task)
+    pending_hours = []
+    remote_files_meta = []
+    for fhour in forecast_hours:
+        fname = gfs_file_name(gfs_hour, fhour)
+        expected = remote_manifest_entries.get(fname)
+        remote_path = f"{remote_dir_for_wrf}/{fname}"
+        if expected and remote_gfs_file_matches(hpc, remote_path, expected):
+            remote_files_meta.append(expected)
+            _append_log(task, f"[GFS] 远端缓存命中并校验通过，跳过下载: {fname}")
+        else:
+            pending_hours.append(fhour)
+    remote_reused = len(remote_files_meta)
+    with tasks_lock:
+        task["gfs_remote_reused_count"] = remote_reused
+    _set_gfs_pipeline_counts(task, verified=remote_reused)
+    if remote_reused:
+        _append_log(task, f"[GFS] 远端缓存预检完成: 命中 {remote_reused}/{total} 个文件")
+
+    local_files = []
+    files_meta = list(remote_files_meta)
+    uploaded = 0
+    verified = remote_reused
+
+    download_workers = int(params.get("gfs_download_workers", GFS_DOWNLOAD_WORKERS) or GFS_DOWNLOAD_WORKERS)
+    upload_workers = int(params.get("gfs_upload_workers", GFS_UPLOAD_WORKERS) or GFS_UPLOAD_WORKERS)
+    download_workers = max(1, min(GFS_DOWNLOAD_WORKERS, download_workers))
+    upload_workers = max(1, min(GFS_UPLOAD_WORKERS, upload_workers))
+    _append_log(task, f"[GFS] 并发配置: 下载 {download_workers} 线程，上传 {upload_workers} 个 SSH 会话")
+    counters_lock = threading.Lock()
+
+    def download_one(fhour):
+        path, meta = _prepare_single_gfs_file(params, task, cache_dir, gfs_hour, fhour, manifest_entries)
+        with counters_lock:
+            downloaded_now = task.get("gfs_downloaded_count", 0) + 1
+            _set_gfs_pipeline_counts(task, downloaded=downloaded_now)
+        return path, meta
+
+    def upload_one(path, expected):
+        # 每次重试都新建会话；受损 PTY 不能再接收命令，只能关闭后续传。
+        owns_session = isinstance(hpc, HpcSession)
+        attempts = GFS_UPLOAD_MAX_ATTEMPTS if owns_session else 1
+        lock_owner = f"gfs-{task.get('id', uuid.uuid4().hex[:12])}:{path.name}"
+        last_error = ""
+        chunk_size = GFS_UPLOAD_CHUNK_SIZE
+        for attempt in range(1, attempts + 1):
+            session = hpc
+            try:
+                if owns_session:
+                    session = HpcSession(password, log_callback=make_log_callback(task))
+                    session.connect()
+                remote_path = f"{remote_dir_for_wrf}/{path.name}"
+                check = session.execute(f"test -s {remote_path} && wc -c < {remote_path} && sha256sum {remote_path}", timeout=60)
+                raw = check.get("stdout", "") or ""
+                size_match = re.search(r"(\d+)", raw)
+                sha_match = re.search(r"\b([0-9a-fA-F]{64})\b", raw)
+                remote_size = int(size_match.group(1)) if size_match else 0
+                remote_sha = sha_match.group(1).lower() if sha_match else ""
+                if remote_size == int(expected["size"]) and remote_sha == expected["sha256"]:
+                    _append_log(task, f"[GFS] 远端已存在且校验通过，跳过上传: {path.name}")
+                    return path, expected
+                if owns_session:
+                    result = session.put_large_file(path, remote_path, chunk_size=chunk_size, lock_owner=lock_owner)
+                else:
+                    result = session.put_large_file(path, remote_path)
+                if result["returncode"] == 0:
+                    return path, expected
+                last_error = result.get("stderr", "上传失败")
+                if not result.get("retryable"):
+                    break
+            except (HpcConnectionError, HpcTimeoutError, pexpect.ExceptionPexpect) as e:
+                last_error = str(e)
+            finally:
+                if owns_session:
+                    session.close()
+            if attempt < attempts:
+                next_chunk_size = max(GFS_UPLOAD_MIN_CHUNK_SIZE, chunk_size // 4)
+                _append_log(
+                    task,
+                    f"[GFS] 上传中断，准备从远端断点重试 {path.name} "
+                    f"({attempt + 1}/{attempts}，块大小 {next_chunk_size // 1024} KiB)",
+                )
+                chunk_size = next_chunk_size
+                time.sleep(min(5, attempt))
+        raise RuntimeError(f"GFS 大文件上传失败: {path.name} ({last_error[-300:]})")
+
+    with ThreadPoolExecutor(max_workers=download_workers, thread_name_prefix="gfs-download") as download_pool, \
+         ThreadPoolExecutor(max_workers=upload_workers if isinstance(hpc, HpcSession) else 1, thread_name_prefix="gfs-upload") as upload_pool:
+        download_futures = [download_pool.submit(download_one, fhour) for fhour in pending_hours]
+        upload_futures = []
+        for future in as_completed(download_futures):
+            path, expected = future.result()
+            upload_futures.append(upload_pool.submit(upload_one, path, expected))
+        for future in as_completed(upload_futures):
+            path, expected = future.result()
+            local_files.append(path)
+            files_meta.append(expected)
+            with counters_lock:
+                uploaded += 1
+                verified += 1
+                _set_gfs_pipeline_counts(task, uploaded=uploaded, verified=verified)
+            try:
+                if path.exists():
+                    path.unlink()
+                    _append_log(task, f"[GFS] 本地文件已删除: {path.name}")
+            except Exception as e:
+                _append_log(task, f"[GFS] 本地文件删除失败: {path.name} ({e})")
+
+    if len(files_meta) != total:
+        raise RuntimeError(f"GFS pipeline 未完成: {len(files_meta)}/{total}")
+
+    merged_meta = {item.get("name"): item for item in remote_manifest_entries.values() if item.get("name")}
+    merged_meta.update({item.get("name"): item for item in manifest_entries.values() if item.get("name")})
+    merged_meta.update({item["name"]: item for item in files_meta})
+    manifest_path, _manifest = write_gfs_manifest(params, list(merged_meta.values()))
+    manifest_result = hpc.put_text_as_file(manifest_path.read_text(encoding="utf-8"), f"{remote_dir_for_wrf}/manifest.json")
+    if manifest_result["returncode"] != 0:
+        raise RuntimeError(f"GFS manifest 上传失败: {manifest_result['stderr'][-300:]}")
+    _append_log(task, "[GFS] manifest.json 已上传到远端缓存目录")
+    _append_log(task, f"[GFS] 流水线下载上传完成并通过校验: {verified}/{total} 个文件")
+    if cleanup:
+        cleanup_gfs_local_cache(params, local_files, task)
+    return files_meta
+
+
 def run_task(task_id, params, password=None):
     """执行任务的完整流程"""
     task = tasks[task_id]
@@ -2641,11 +3792,180 @@ def run_task(task_id, params, password=None):
         try:
             _execute_task(task_id, params, password)
         except Exception as e:
+            _append_log(task, f"[错误] {e}", source="diagnostic")
             with tasks_lock:
                 tasks[task_id]["status"] = "error"
                 tasks[task_id]["error"] = str(e)
     t = threading.Thread(target=_run, daemon=True)
     t.start()
+
+
+def _execute_local_task(task, params):
+    """在 macOS 本机运行 wrf.sh，并复用既有可视化与任务日志机制。"""
+    if not WRF_LOCAL_GFS_SH.is_file():
+        raise RuntimeError(f"未找到本地 GFS 运行脚本: {WRF_LOCAL_GFS_SH}")
+
+    # 本机路径只下载和校验 GFS 缓存，不会调用任何超算上传逻辑。
+    if params.get("data_source", "era5") == "gfs":
+        _update_task_stage(task, "data", log="正在下载并校验本机 GFS 数据...")
+        ensure_gfs_local_cache(params, task)
+        with tasks_lock:
+            task["params"] = params
+            task["params_summary"] = task_params_summary(params)
+
+    task_tag = task.get("display_id") or task_display_id(params)
+    work_dir = WRF_LOCAL_WORK_DIR
+    config_dir = work_dir / "task_configs"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config_dir / f"{task_tag}.json"
+    config_path.write_text(json.dumps({
+        **params,
+        "display_id": task_tag,
+        "output": {"task_tag": task_tag},
+        "time_range": {
+            "start_year": params["start_year"], "start_month": params["start_month"],
+            "start_day": params["start_day"], "start_hour": params["start_hour"],
+            "end_year": params["end_year"], "end_month": params["end_month"],
+            "end_day": params["end_day"], "end_hour": params["end_hour"],
+        },
+        "center": {"lat": params["ref_lat"], "lon": params["ref_lon"]},
+        "domains": [
+            {key: params.get(f"{key}_d0{level}") for key in ("dx", "dy", "e_we", "e_sn", "i_parent_start", "j_parent_start")}
+            for level in range(1, int(params.get("max_dom", 1)) + 1)
+        ],
+        "physics": {key: params.get(key) for key in PHYSICS_PRESETS["默认通用"]},
+        "gfs_cache": {
+            "cycle_date": params.get("gfs_cycle_date"), "cycle_hour": params.get("gfs_cycle_hour"),
+            "forecast_hours": params.get("gfs_forecast_hours"),
+            "gfs_file_interval_hours": params.get("gfs_file_interval_hours"),
+        },
+        "assimilation": {"scheme": params.get("assimilation_scheme", "off"), "params": params.get("assimilation_params", {})},
+    }, ensure_ascii=False), encoding="utf-8")
+
+    env = os.environ.copy()
+    env.update({
+        "WRF_RUNTIME": "macos",
+        "WRF_NONINTERACTIVE": "true",
+        "WRF_TASK_CONFIG": str(config_path),
+        "WRF_TASK_TAG": task_tag,
+        "WORK_DIR": str(work_dir),
+        "WRF_GFS_CACHE_ROOT": str(GFS_LOCAL_CACHE_DIR),
+        # Apple Silicon 本机默认保留部分核心给系统与 Web 服务；可用环境变量覆盖。
+        "WRF_MPI_PROCESSES": env.get("WRF_MPI_PROCESSES", "4"),
+        "WRF_GEOG_DATA_RES": env.get("WRF_GEOG_DATA_RES", "lowres"),
+    })
+    with tasks_lock:
+        task["runtime_details"] = {
+            "runtime": "macos",
+            "data_source": "gfs",
+            "geog_data_res": env["WRF_GEOG_DATA_RES"],
+            "mpi_requested": env["WRF_MPI_PROCESSES"],
+        }
+    _update_task_stage(task, "prepare", log="正在使用本机 macOS WRF 环境...")
+    _append_log(task, f"[本机] 工作目录: {work_dir}")
+    _append_log(task, "[本机] GFS 直接由本机缓存供 WPS 使用；无上传步骤")
+    _append_log(task, f"[本机] 启动 GFS 专用入口: bash {WRF_LOCAL_GFS_SH.name}")
+    process = subprocess.Popen(
+        ["bash", str(WRF_LOCAL_GFS_SH)], cwd=BASE_DIR, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
+        start_new_session=True,
+    )
+    returncode = _stream_local_process(task, process)
+    if returncode != 0:
+        raise RuntimeError(f"本机 WRF 运行失败（退出码 {process.returncode}），请查看任务日志")
+
+    run_dir = work_dir / f"WRF_{task_tag}" / "run"
+    _update_task_stage(task, "download", log="本机 WRF 已完成，正在校验并归档输出...")
+    _append_log(task, "[本机] WRF 已完成，开始校验 run 目录中的 wrfout 输出")
+    source_outputs = _validate_wrfout_outputs(params, run_dir)
+    if not any(source_outputs.values()):
+        raise RuntimeError(f"本机 WRF 未生成输出文件: {run_dir}")
+    target_dir = task_result_dir(task, params)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    _update_task_stage(task, "download", log="正在归档本机 WRF 输出...")
+    copied = 0
+    for files in source_outputs.values():
+        for output in files:
+            shutil.copy2(output, target_dir / output.name)
+            copied += 1
+    _append_log(task, f"[本机] 已归档 {copied} 个 wrfout 文件到 {target_dir}")
+    _finalize_task_outputs(task, params, target_dir, "macos")
+
+
+def _stream_local_process(task, process, eof_grace_seconds=2.0):
+    """实时转发本机脚本日志，并防止遗留子进程占用 stdout 阻断收尾。"""
+    stdout = process.stdout
+    if stdout is None:
+        return process.wait()
+
+    selector = selectors.DefaultSelector()
+    selector.register(stdout, selectors.EVENT_READ)
+    done_marker_seen = False
+    eof_received = False
+    last_output_at = time.monotonic()
+    pending = b""
+
+    def handle_line(raw_line):
+        nonlocal done_marker_seen, last_output_at
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+        last_output_at = time.monotonic()
+        if line.startswith("[stage-status] "):
+            try:
+                stage_data = json.loads(line[len("[stage-status] "):])
+                _apply_runtime_stage(task, stage_data)
+                if stage_data.get("stage") == "done" and stage_data.get("status") == "done":
+                    done_marker_seen = True
+                    _append_log(task, "[本机] 模型脚本已完成，正在关闭日志流并准备归档")
+            except (ValueError, TypeError):
+                _append_log(task, f"[诊断] 无法解析本机阶段记录: {line}", source="diagnostic")
+        _append_log(task, line)
+
+    try:
+        while True:
+            events = selector.select(timeout=0.5)
+            if events:
+                chunk = os.read(stdout.fileno(), 65536)
+                if not chunk:
+                    eof_received = True
+                    if pending:
+                        handle_line(pending)
+                    break
+                pending += chunk
+                while b"\n" in pending:
+                    raw_line, pending = pending.split(b"\n", 1)
+                    handle_line(raw_line)
+                continue
+
+            returncode = process.poll()
+            if returncode is None:
+                continue
+            # 正常脚本在这里很快收到 EOF。若后台日志进程继承了 stdout，
+            # 父脚本退出后管道仍不会关闭；短暂排空后主动继续后续收尾。
+            grace = eof_grace_seconds if done_marker_seen else max(10.0, eof_grace_seconds)
+            if time.monotonic() - last_output_at >= grace:
+                _append_log(task, "[诊断] 主脚本已退出但日志管道仍未关闭，已结束遗留日志跟随进程", source="diagnostic")
+                break
+    finally:
+        try:
+            selector.unregister(stdout)
+        except Exception:
+            pass
+        selector.close()
+        if not eof_received and process.poll() is not None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        stdout.close()
+
+    try:
+        return process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        return process.wait(timeout=5)
 
 
 def _execute_task(task_id, params, password):
@@ -2675,8 +3995,7 @@ def _execute_task(task_id, params, password):
         run_viz_export(viz_name, start_dt=start_dt, end_dt=end_dt,
                        wrfout_dir=wrfout_dir_for_params(params),
                        ref_lat=params['ref_lat'], ref_lon=params['ref_lon'], params=params)
-        # 删除 wrfout 结果文件（已生成 viz，不再需要原始数据）
-        _delete_wrfout(wrfout_dir_for_params(params))
+        _append_log(task, f"[结果] WRF 原始输出已保留: {wrfout_dir_for_params(params)}")
         task["viz_url"] = f"/visualize/{viz_name}"
         _finish_task(task)
         return
@@ -2696,9 +4015,13 @@ def _execute_task(task_id, params, password):
         run_viz_export(cov_name, start_dt=start_dt, end_dt=end_dt,
                        wrfout_dir=str(wrfout_d),
                        ref_lat=params['ref_lat'], ref_lon=params['ref_lon'], params=params)
-        _delete_wrfout(wrfout_d)
+        _append_log(task, f"[结果] WRF 原始输出已保留: {wrfout_d}")
         task["viz_url"] = f"/visualize/{cov_name}"
         _finish_task(task)
+        return
+
+    if params.get("execution_mode") == "local":
+        _execute_local_task(task, params)
         return
 
     # 需要超算，等待密码
@@ -2726,27 +4049,53 @@ def _execute_task(task_id, params, password):
     hpc = HpcSession(password, log_callback=log_cb)
 
     try:
-        _update_step(task, 0, "prepare", log="正在连接超算 " + HPC_HOST + "...")
+        hpc_data_source = str(params.get("data_source", "era5")).lower()
+        hpc_runner = WRF_HPC_GFS_SH if hpc_data_source == "gfs" else WRF_HPC_ERA5_SH
+        if not hpc_runner.is_file():
+            raise RuntimeError(f"未找到超算 {hpc_data_source.upper()} 运行脚本: {hpc_runner}")
+        with tasks_lock:
+            task["runtime_details"] = {"runtime": "hpc", "data_source": hpc_data_source, "host": HPC_HOST}
+        _update_task_stage(task, "prepare", log="正在连接超算 " + HPC_HOST + "...")
         _append_log(task, f"[系统] 连接超算 {HPC_HOST} 中...")
         hpc.connect()
 
-        # 上传 wrf.sh
-        _update_step(task, 0, "prepare", log="传输 wrf.sh 到超算...")
-        _append_log(task, f"[系统] 传输 wrf.sh → {HPC_HOST}:{HPC_REMOTE_DIR}/")
-        result = hpc.put_file(WRF_SH, f"{HPC_REMOTE_DIR}/wrf.sh")
+        if hpc_data_source == "gfs":
+            # 先验证远端缓存。只有当前任务需要的时次不完整时，才联网下载并上传。
+            if not remote_gfs_cache_covers_task(hpc, params, task):
+                _append_log(task, "[GFS] 超算缓存不能覆盖任务，开始本机下载并上传缺失数据...")
+                select_available_gfs_cycle(params, task)
+                # 网络选择可改变 cycle；必须再次优先检查新 cycle 的超算缓存。
+                if not remote_gfs_cache_covers_task(hpc, params, task):
+                    upload_gfs_files_to_hpc(params, task, password, hpc)
+                else:
+                    _append_log(task, "[GFS] 可用 cycle 已在超算缓存中，跳过下载和上传")
+            with tasks_lock:
+                task.setdefault("runtime_details", {}).update({
+                    "gfs_cycle": f"{params.get('gfs_cycle_date')}/{params.get('gfs_cycle_hour')}Z",
+                    "gfs_remote_cache": gfs_remote_cycle_dir(params),
+                })
+
+        source_label = hpc_data_source.upper()
+        _update_task_stage(task, "prepare", log=f"传输超算 {source_label} 运行脚本...")
+        _append_log(task, f"[系统] 传输 {source_label} 运行脚本 → {HPC_HOST}:{HPC_REMOTE_DIR}/")
+        result = hpc.put_file(WRF_CORE_SH, f"{HPC_REMOTE_DIR}/wrf.sh")
         if result["returncode"] != 0:
             _append_log(task, f"[错误] 传输 wrf.sh 失败")
             raise RuntimeError(f"传输 wrf.sh 失败: {result['stderr'][-300:]}")
+        result = hpc.put_file(hpc_runner, f"{HPC_REMOTE_DIR}/{hpc_runner.name}")
+        if result["returncode"] != 0:
+            _append_log(task, f"[错误] 传输 {source_label} 专用入口失败")
+            raise RuntimeError(f"传输 {source_label} 专用入口失败: {result['stderr'][-300:]}")
         task["upload_method"] = result.get("method", "")
         if result.get("remote_sha256"):
             _append_log(task, f"[系统] wrf.sh 远端 SHA256: {result['remote_sha256']}")
-        _verify_remote_shell_script(hpc, task, f"{HPC_REMOTE_DIR}/wrf.sh", "wrf.sh")
-        _append_log(task, "[成功] wrf.sh 传输完成")
-        _update_step(task, 0, "prepare", log="脚本传输完成")
+        _verify_remote_shell_script(hpc, task, f"{HPC_REMOTE_DIR}/{hpc_runner.name}", hpc_runner.name)
+        _append_log(task, f"[成功] {source_label} 专用运行脚本传输完成")
+        _update_task_stage(task, "prepare", log="脚本传输完成")
 
         # 在超算上执行 wrf.sh（非交互模式）
-        _update_step(task, 1, "wps", log="正在提交 WRF 模拟任务...")
-        tag = wrfout_tag(params)
+        _update_task_stage(task, "prepare", log="正在提交 WRF 模拟任务...")
+        tag = task.get("display_id") or task_id
         task_config = build_task_config(task_id, params)
         config_path = f"{HPC_REMOTE_DIR}/task_config_{tag}.json"
         config_json = json.dumps(task_config, ensure_ascii=False, indent=2)
@@ -2756,6 +4105,16 @@ def _execute_task(task_id, params, password):
             _append_log(task, "[错误] 传输 task_config.json 失败")
             raise RuntimeError(f"传输 task_config.json 失败: {cfg_result['stderr'][-300:]}")
 
+        gfs_start_env = ""
+        if hpc_data_source == "gfs":
+            hours = " ".join(f"{int(hour):03d}" for hour in params.get("gfs_forecast_hours", []))
+            gfs_start_env = (
+                "export WRF_GFS_CACHE_ROOT=~/Data/GFS\n"
+                f"export WRF_GFS_DATE={params.get('gfs_cycle_date', '')}\n"
+                f"export WRF_GFS_HOUR={params.get('gfs_cycle_hour', '')}\n"
+                f"export WRF_GFS_FORECAST_HOURS='{hours}'\n"
+                f"export WRF_GFS_FILE_INTERVAL_HOURS={params.get('gfs_file_interval_hours', GFS_DEFAULT_FILE_INTERVAL_HOURS)}\n"
+            )
         start_script = (
             f"#!/bin/bash\n"
             f"cd {HPC_REMOTE_DIR}\n"
@@ -2772,7 +4131,9 @@ def _execute_task(task_id, params, password):
             f"export WRF_END_HOUR={params['end_hour']:02d}\n"
             f"export WRF_REF_LAT={params['ref_lat']}\n"
             f"export WRF_REF_LON={params['ref_lon']}\n"
-            f"export WRF_DATA_SOURCE={params.get('data_source', 'era5')}\n"
+            f"export WRF_DATA_SOURCE={hpc_data_source}\n"
+            f"{gfs_start_env}"
+            f"export WRF_ASSIMILATION_SCHEME={params.get('assimilation_scheme', 'off')}\n"
             f"export WRF_NUM_METGRID_LEVELS={params.get('num_metgrid_levels', 38)}\n"
             f"export WRF_MP_PHYSICS={params.get('mp_physics', 8)}\n"
             f"export WRF_CU_PHYSICS={params.get('cu_physics', 0)}\n"
@@ -2810,14 +4171,14 @@ def _execute_task(task_id, params, password):
             f"export WRF_J_PARENT_START_D03={params.get('j_parent_start_d03', 6)}\n"
             f"export WRF_I_PARENT_START_D04={params.get('i_parent_start_d04', 6)}\n"
             f"export WRF_J_PARENT_START_D04={params.get('j_parent_start_d04', 6)}\n"
-            f"bash wrf.sh </dev/null 2>&1 | tee wrf_run_{tag}.log\n"
+            f"bash {hpc_runner.name} </dev/null 2>&1 | tee wrf_run_{tag}.log\n"
         )
 
         script_path = f"{HPC_REMOTE_DIR}/wrf_start_{tag}.sh"
         log_path = f"{HPC_REMOTE_DIR}/wrf_nohup_{tag}.log"
 
         _append_log(task, f"[系统] 在超算上创建启动脚本并提交 WRF...")
-        _append_log(task, f"[命令] bash wrf.sh (开始 {params['start_year']}-{params['start_month']:02d}-{params['start_day']:02d} ~ {params['end_year']}-{params['end_month']:02d}-{params['end_day']:02d})")
+        _append_log(task, f"[命令] bash {hpc_runner.name} (数据源 {source_label}，开始 {params['start_year']}-{params['start_month']:02d}-{params['start_day']:02d} ~ {params['end_year']}-{params['end_month']:02d}-{params['end_day']:02d})")
 
         start_result = hpc.put_text_as_file(start_script, script_path)
         if start_result["returncode"] != 0:
@@ -2835,8 +4196,10 @@ def _execute_task(task_id, params, password):
             _append_log(task, f"[错误] 未能获取有效 PID，stdout: {result['stdout'][:200]}")
             raise RuntimeError("WRF 启动失败：未能获取有效进程 PID")
         task["hpc_pid"] = pid
+        with tasks_lock:
+            task.setdefault("runtime_details", {})["pid"] = pid
         _append_log(task, f"[成功] WRF 模拟已启动 (PID: {pid})")
-        _update_step(task, 2, "hpc_run", log=f"WRF 模拟已启动 (PID: {pid})，等待运行完成...")
+        _update_task_stage(task, "wrf", log=f"WRF 模拟已启动 (PID: {pid})，等待运行完成...")
 
         # 轮询等待完成（复用同一 SSH 会话）
         wrf_work_dir = f"{HPC_REMOTE_DIR}/WRF_{tag}/run"
@@ -2845,22 +4208,35 @@ def _execute_task(task_id, params, password):
         remote_log_paths = [
             ("阶段", f"{HPC_REMOTE_DIR}/stage_status_{tag}.jsonl"),
             ("主流程", f"{HPC_REMOTE_DIR}/wrf_run_{tag}.log"),
+            ("启动脚本", script_path),
             ("geogrid", f"{wps_work_dir}/geogrid.log"),
             ("ungrib", f"{wps_work_dir}/ungrib.log"),
             ("metgrid", f"{wps_work_dir}/metgrid.log"),
             ("real", f"{wrf_work_dir}/real.log"),
             ("wrf", f"{wrf_work_dir}/wrf.log"),
+            ("wrf-rsl", f"{wrf_work_dir}/rsl.error.0000"),
         ]
         remote_seen = {}
         max_wait = 7200
         waited = 0
-        _append_log(task, f"[系统] 轮询等待 WRF 完成 (最长 {max_wait//3600} 小时)...")
+        data_stage_no_progress_logged = False
+        _append_log(task, f"[系统] 每 {HPC_LOG_POLL_SECONDS} 秒同步超算阶段和 WPS/WRF 日志（最长 {max_wait//3600} 小时）...")
         start_dt, end_dt = params_to_dt_range(params)
         expected_count = int((end_dt - start_dt).total_seconds() / 3600) + 1
         while waited < max_wait:
-            time.sleep(60)
-            waited += 60
-            _sync_remote_logs(hpc, task, remote_log_paths, remote_seen)
+            time.sleep(HPC_LOG_POLL_SECONDS)
+            waited += HPC_LOG_POLL_SECONDS
+            stage_result = _sync_remote_logs(hpc, task, remote_log_paths, remote_seen)
+            if stage_result.get("failed"):
+                raise RuntimeError(stage_result.get("error") or "远端任务失败")
+            stage_data = task.get("stage_status", {}) or {}
+            if stage_data.get("stage") == "data" and stage_data.get("status") == "running":
+                msg = stage_data.get("message") or "ERA5 数据准备中"
+                _update_task_stage(task, "data", log=msg)
+                if waited >= 180 and not data_stage_no_progress_logged:
+                    _append_log(task, "[诊断] ERA5 数据准备超过 3 分钟无进展，请检查远端数据路径和运行日志")
+                    data_stage_no_progress_logged = True
+                continue
             check_cmd = "; ".join(
                 f"printf '{dom}:'; ls {wrf_work_dir}/wrfout_{dom}_* 2>/dev/null | wc -l"
                 for dom in domain_ids
@@ -2872,8 +4248,18 @@ def _execute_task(task_id, params, password):
                 if m:
                     counts[m.group(1)] = int(m.group(2))
             count_text = ", ".join(f"{dom}:{counts.get(dom, 0)}/{expected_count}" for dom in domain_ids)
-            _append_log(task, f"[轮询] 已等待 {waited//60} 分钟, wrfout 文件数: {count_text}")
-            _update_step(task, 2, "hpc_run", log=f"已等待 {waited//60} 分钟, wrfout 文件数: {count_text}")
+            with tasks_lock:
+                task["wrfout_counts"] = {dom: f"{counts.get(dom, 0)}/{expected_count}" for dom in domain_ids}
+                task["progress_message"] = f"已等待 {waited//60} 分钟，WRF 输出文件: {count_text}"
+            if waited == HPC_LOG_POLL_SECONDS or waited % 300 < HPC_LOG_POLL_SECONDS:
+                _append_log(task, f"[进度] 已等待 {waited//60} 分钟, wrfout 文件数: {count_text}", source="summary")
+            _update_task_stage(task, "wrf", log=f"已等待 {waited//60} 分钟, wrfout 文件数: {count_text}")
+            success_check = hpc.execute(f"grep -q 'SUCCESS COMPLETE WRF' {wrf_work_dir}/rsl.error.0000 2>/dev/null", timeout=30)
+            if success_check.get("returncode") == 0:
+                _append_log(task, "[成功] rsl.error.0000 显示 WRF 已成功完成")
+                _sync_remote_logs(hpc, task, remote_log_paths, remote_seen)
+                time.sleep(10)
+                break
             if counts and all(counts.get(dom, 0) >= expected_count for dom in domain_ids):
                 _append_log(task, f"[成功] WRF 运行完成")
                 _sync_remote_logs(hpc, task, remote_log_paths, remote_seen)
@@ -2884,9 +4270,9 @@ def _execute_task(task_id, params, password):
             raise RuntimeError("WRF 运行超时（2小时）")
 
         # 下载 wrfout 文件（复用同一 SSH 会话），按日期+经纬度保存子目录
-        _update_step(task, 3, "download", log="正在获取文件列表...")
+        _update_task_stage(task, "download", log="正在获取文件列表...")
         _append_log(task, f"[系统] 获取 wrfout 文件列表...")
-        local_out_dir = wrfout_dir_for_params(params)
+        local_out_dir = task_result_dir(task, params)
         os.makedirs(local_out_dir, exist_ok=True)
         _append_log(task, f"[系统] 保存到: {local_out_dir}")
 
@@ -2895,7 +4281,7 @@ def _execute_task(task_id, params, password):
         remote_files = [f.strip() for f in result["stdout"].strip().split("\n") if f.strip()]
         total = len(remote_files)
         _append_log(task, f"[系统] 共 {total} 个 wrfout 文件，开始下载到本地...")
-        _update_step(task, 3, "download", log=f"共 {total} 个文件，开始下载...")
+        _update_task_stage(task, "download", log=f"共 {total} 个文件，开始下载...")
         for i, rf in enumerate(remote_files):
             fname = Path(rf).name
             m = re.match(r"wrfout_(d0[1-4])_", fname)
@@ -2903,27 +4289,17 @@ def _execute_task(task_id, params, password):
             os.makedirs(domain_dir, exist_ok=True)
             local_path = domain_dir / fname
             _append_log(task, f"[下载] ({i+1}/{total}) {fname}")
-            _update_step(task, 3, "download", log=f"下载: {fname} ({i+1}/{total})")
+            _update_task_stage(task, "download", log=f"下载: {fname} ({i+1}/{total})")
             res = hpc.get_file(rf, str(local_path))
             if res["returncode"] != 0:
                 _append_log(task, f"[错误] 下载失败: {fname}")
-                _update_step(task, 3, "download", log=f"下载失败: {fname} - {res['stderr'][-100:]}")
+                _update_task_stage(task, "download", log=f"下载失败: {fname} - {res['stderr'][-100:]}")
         _append_log(task, "[成功] 所有文件下载完成")
 
     finally:
         hpc.close()
 
-    # 生成可视化（从对应 wrfout 子目录读取）
-    _update_step(task, 4, "viz")
-    viz_name = wrfout_tag(params)
-    start_dt, end_dt = params_to_dt_range(params)
-    run_viz_export(viz_name, start_dt=start_dt, end_dt=end_dt,
-                   wrfout_dir=wrfout_dir_for_params(params),
-                   ref_lat=params['ref_lat'], ref_lon=params['ref_lon'], params=params)
-    # 删除 wrfout 结果文件（已生成 viz，不再需要原始数据）
-    _delete_wrfout(wrfout_dir_for_params(params))
-    task["viz_url"] = f"/visualize/{viz_name}"
-    _finish_task(task)
+    _finalize_task_outputs(task, params, task_result_dir(task, params), "hpc")
 
 
 def make_log_callback(task):
@@ -2963,38 +4339,140 @@ def _verify_remote_shell_script(hpc, task, remote_path, label):
     raise RuntimeError(f"{label} 语法校验失败: {(output.splitlines() or ['未知错误'])[-1]}")
 
 
+def _verify_remote_text_contains(hpc, task, remote_path, label, required_strings):
+    """校验远端文本包含关键字段，防止旧脚本或启动脚本被执行。"""
+    quoted = _remote_shell_path(remote_path)
+    missing = []
+    for text in required_strings:
+        pattern = shlex.quote(text)
+        result = hpc.execute(f"grep -F -- {pattern} {quoted} >/dev/null 2>&1", timeout=30)
+        if result.get("returncode") != 0:
+            missing.append(text)
+    if not missing:
+        _append_log(task, f"[成功] {label} 关键字段校验通过")
+        return
+    _append_log(task, f"[错误] {label} 关键字段缺失: {', '.join(missing)}")
+    context = hpc.execute(f"tail -80 {quoted}", timeout=30)
+    context_text = (context.get("stdout") or "").strip()
+    if context_text:
+        _append_log(task, f"[{label}] 末尾上下文:")
+        for line in context_text.splitlines()[-20:]:
+            _append_log(task, f"[{label}] {line}")
+    raise RuntimeError(f"{label} 版本不一致，缺少: {', '.join(missing)}")
+
+
 def _strip_ansi(text):
     return re.sub(r"\x1b\[[0-9;]*m", "", text or "")
 
 
+def _log_source_for_label(label):
+    if label in {"geogrid", "ungrib", "metgrid"}:
+        return "wps"
+    if label in {"real", "wrf", "wrf-rsl"}:
+        return "wrf"
+    if label == "启动脚本":
+        return "diagnostic"
+    if label == "阶段":
+        return "summary"
+    if label == "主流程":
+        return "summary"
+    return "diagnostic"
+
+
+def _should_promote_remote_line(label, line):
+    if label == "阶段":
+        return False
+    if label == "主流程":
+        keywords = (
+            "[✓ INFO]", "[✗ ERROR]", "[ERROR]", "ERROR:", "错误", "失败", "完成",
+            "运行geogrid", "运行ungrib", "运行metgrid", "运行real", "运行WRF",
+            "SUCCESS COMPLETE WRF",
+        )
+        return any(key in line for key in keywords)
+    if label == "wrf-rsl":
+        return "SUCCESS COMPLETE WRF" in line or "FATAL" in line or "ERROR" in line
+    return "ERROR" in line or "FATAL" in line or "错误" in line or "失败" in line
+
+
+def _remote_new_lines(hpc, path, state):
+    quoted = _remote_shell_path(path)
+    count_result = hpc.execute(f"test -f {quoted} && wc -l < {quoted} || true", timeout=20)
+    count_text = (count_result.get("stdout") or "").strip()
+    match = re.search(r"(\d+)", count_text)
+    if not match:
+        return count_result.get("stdout", "").splitlines(), len(count_result.get("stdout", "").splitlines())
+
+    total_lines = int(match.group(1))
+    last_line = int(state.get("line", 0) or 0)
+    if total_lines < last_line:
+        last_line = 0
+    if total_lines == last_line:
+        return [], total_lines
+    if last_line == 0 and total_lines > 120:
+        start_line = total_lines - 119
+    else:
+        start_line = last_line + 1
+    tail_result = hpc.execute(f"tail -n +{start_line} {quoted}", timeout=20)
+    return tail_result.get("stdout", "").splitlines(), total_lines
+
+
 def _sync_remote_logs(hpc, task, remote_paths, seen_counts):
     """读取远端关键日志的新增行，让任务页能看到 WPS/WRF 内部进度。"""
+    result_state = {"failed": False, "error": ""}
     for label, path in remote_paths:
         try:
-            result = hpc.execute(f"test -f {path} && tail -80 {path} || true", timeout=20)
+            state = seen_counts.get(path)
+            if not isinstance(state, dict):
+                state = {"line": int(state or 0)}
+            raw_lines, total_lines = _remote_new_lines(hpc, path, state)
         except Exception as e:
-            _append_log(task, f"[远端日志] {label} 读取失败: {e}")
+            _append_log(task, f"[远端日志] {label} 读取失败: {e}", source="diagnostic", summary=False)
             continue
-        lines = [_strip_ansi(line).strip() for line in result.get("stdout", "").splitlines()]
+        lines = [_strip_ansi(line).strip() for line in raw_lines]
         lines = [line for line in lines if line and not line.startswith("$ ") and not line.startswith("EC:")]
-        start = seen_counts.get(path, 0)
-        if len(lines) < start:
-            start = 0
-        for line in lines[start:]:
-            _append_log(task, f"[{label}] {line}")
+        source = _log_source_for_label(label)
+        for line in lines:
+            display_line = f"[{label}] {line}"
+            _append_log(task, display_line, source=source, summary=_should_promote_remote_line(label, line))
             if label == "阶段":
                 try:
                     data = json.loads(line)
                     with tasks_lock:
                         task["remote_stage"] = data.get("stage", "")
                         task["stage_status"] = data
-                        if data.get("status") == "error":
+                        if data.get("status") in ("error", "failed") or data.get("stage") == "failed":
                             task["remote_error_summary"] = data.get("message", "")
-                        elif data.get("stage") == "data" and data.get("status") == "running":
-                            task["log"] = data.get("message") or "数据准备中"
+                            result_state["failed"] = True
+                            result_state["error"] = data.get("message", "") or "远端任务失败"
+                    _apply_runtime_stage(task, data)
+                    message = data.get("message") or f"{data.get('stage', '')}/{data.get('status', '')}"
+                    if message:
+                        _append_log(task, f"[阶段] {message}", source="summary")
+                        with tasks_lock:
+                            task["log"] = message
+                            task["progress_message"] = message
                 except Exception:
                     pass
-        seen_counts[path] = len(lines)
+        seen_counts[path] = {"line": total_lines}
+    return result_state
+
+
+def _apply_runtime_stage(task, stage_data):
+    """将本机/远端 wrf.sh 的内部阶段映射到统一页面流程。
+
+    远端脚本的 done 只代表模型阶段结束；结果下载和可视化仍需由 Web
+    服务完成，因此不能在此提前把页面标记为完成。
+    """
+    stage = str(stage_data.get("stage", "") or "")
+    status = str(stage_data.get("status", "") or "")
+    message = stage_data.get("message") or ""
+    if status in {"error", "failed"} or stage == "failed":
+        return
+    if stage == "done":
+        _update_task_stage(task, "wrf", log=message or "WRF 模型计算完成，准备归档结果")
+        return
+    if stage in TASK_STAGE_STEPS:
+        _update_task_stage(task, stage, log=message)
 
 
 def find_color_schemes():
@@ -3016,17 +4494,55 @@ def _update_step(task, step, step_name, log=""):
             task["log"] = log
 
 
-def _append_log(task, line):
+def _infer_log_source(line):
+    text = str(line or "")
+    lower_text = text.lower()
+    if text.startswith("[GFS]") or text.startswith("[ERA5]") or "gfs缓存" in text or "gfs cycle" in lower_text:
+        return "data"
+    if text.startswith("[下载]"):
+        return "data"
+    if text.startswith("[诊断]") or text.startswith("[远端日志]") or text.startswith("[启动脚本]") or "语法校验" in text or "关键字段" in text:
+        return "diagnostic"
+    if (text.startswith("[geogrid]") or text.startswith("[ungrib]") or text.startswith("[metgrid]")
+            or any(marker in lower_text for marker in ("geogrid", "ungrib", "metgrid", "link_grib", "namelist.wps"))):
+        return "wps"
+    if (text.startswith("[real]") or text.startswith("[wrf]") or text.startswith("[wrf-rsl]")
+            or any(marker in lower_text for marker in ("real.exe", "wrf.exe", "rsl.error", "namelist.input", "timing for"))):
+        return "wrf"
+    return "summary"
+
+
+def _append_log(task, line, source=None, summary=True):
     """追加日志行到任务状态，带时间戳"""
     from datetime import datetime
     ts = datetime.now().strftime("%H:%M:%S")
+    source = source or _infer_log_source(line)
+    item = {"time": ts, "text": line, "source": source}
     with tasks_lock:
-        logs = task.get("logs", [])
-        logs.append({"time": ts, "text": line})
-        if len(logs) > 500:  # 防止日志过多
-            logs[:] = logs[-500:]
-        task["logs"] = logs
-        task["log"] = line  # 最新一行保持同步
+        dedupe = task.setdefault("_log_dedupe", set())
+        dedupe_key = (source, line)
+        if dedupe_key in dedupe:
+            return
+        dedupe.add(dedupe_key)
+        if len(dedupe) > 1200:
+            task["_log_dedupe"] = set(list(dedupe)[-800:])
+
+        log_sources = task.get("log_sources", {})
+        source_logs = log_sources.get(source, [])
+        source_logs.append(item)
+        if len(source_logs) > 500:
+            source_logs[:] = source_logs[-500:]
+        log_sources[source] = source_logs
+        task["log_sources"] = log_sources
+
+        if summary:
+            logs = task.get("logs", [])
+            logs.append(item)
+            if len(logs) > 300:
+                logs[:] = logs[-300:]
+            task["logs"] = logs
+            task["log"] = line
+            task["progress_message"] = line
 
 
 def _finish_task(task):
@@ -3037,16 +4553,6 @@ def _finish_task(task):
         task["status"] = "done"
         task["stage"] = "done"
         task["current_step"] = 5
-
-
-def _delete_wrfout(wrfout_dir):
-    """删除 wrfout 目录（viz 已生成，不再需要原始数据）"""
-    import shutil
-    try:
-        if wrfout_dir and wrfout_dir.exists():
-            shutil.rmtree(str(wrfout_dir))
-    except Exception:
-        pass
 
 
 # === Flask 路由 ===
@@ -3140,10 +4646,30 @@ def submit():
         logging.warning(f"物理参数兼容性警告: {'; '.join(warnings)}")
 
     # 数据源参数
+    execution_mode = str(data.get("execution_mode", WRF_EXECUTION_MODE) or WRF_EXECUTION_MODE).lower()
+    if execution_mode not in ("local", "hpc"):
+        return jsonify({"error": "execution_mode 必须是 local 或 hpc"}), 400
+    data["execution_mode"] = execution_mode
     data_source = data.get("data_source", "era5")
     if data_source not in ("era5", "gfs"):
         data_source = "era5"
     data["data_source"] = data_source
+    if execution_mode == "local" and data_source != "gfs":
+        return jsonify({"error": "本地 Mac 任务仅支持 GFS 数据源"}), 400
+    try:
+        data["gfs_file_interval_hours"] = int(data.get("gfs_file_interval_hours", GFS_DEFAULT_FILE_INTERVAL_HOURS))
+    except (TypeError, ValueError):
+        return jsonify({"error": "gfs_file_interval_hours 必须是 1/3/6/12/24"}), 400
+    if data["gfs_file_interval_hours"] not in (1, 3, 6, 12, 24):
+        return jsonify({"error": "gfs_file_interval_hours 必须是 1/3/6/12/24"}), 400
+    data["assimilation_scheme"] = str(data.get("assimilation_scheme", "off") or "off")
+    if data["assimilation_scheme"] not in ASSIMILATION_SCHEMES:
+        return jsonify({"error": "assimilation_scheme 无效"}), 400
+    if data_source == "gfs":
+        try:
+            apply_gfs_auto_72h(data)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
     # 自动设置 num_metgrid_levels
     if "num_metgrid_levels" not in data:
         data["num_metgrid_levels"] = 34 if data_source == "gfs" else 38
@@ -3152,6 +4678,11 @@ def submit():
             data["num_metgrid_levels"] = int(data["num_metgrid_levels"])
         except (TypeError, ValueError):
             return jsonify({"error": "num_metgrid_levels 必须是整数"}), 400
+    # 当前 GFS 处理链使用 WPS 标准 GFS Vtable，其 met_em 文件固定为 34 层。
+    # 强制统一该值，避免前端旧页面、API 调用或预设遗留的 ERA5=38 导致
+    # real.exe 在初始化阶段报 SIZE MISMATCH。
+    if data_source == "gfs":
+        data["num_metgrid_levels"] = 34
 
     # 域名参数校验 (支持 D01-D04)
     try:
@@ -3235,7 +4766,7 @@ def submit():
     viz_exists = find_viz_for_params(data)
     cov_source, cov_name = find_local_coverage(data)
     needs_hpc = not (is_default and find_existing_viz()) and not covered and not viz_exists and not cov_source
-    needs_password = needs_hpc
+    needs_password = needs_hpc and data["execution_mode"] == "hpc"
 
     with tasks_lock:
         tasks[task_id] = {
@@ -3325,9 +4856,17 @@ def stream(task_id):
                 "stage_status": task.get("stage_status", {}),
                 "remote_error_summary": task.get("remote_error_summary", ""),
                 "upload_method": task.get("upload_method", ""),
+                "runtime_details": task.get("runtime_details", {}),
                 "current_step": step,
                 "log": log,
                 "logs": logs,
+                "log_sources": task.get("log_sources", {}),
+                "progress_message": task.get("progress_message", log),
+                "wrfout_counts": task.get("wrfout_counts", {}),
+                "gfs_total_count": task.get("gfs_total_count", 0),
+                "gfs_downloaded_count": task.get("gfs_downloaded_count", 0),
+                "gfs_uploaded_count": task.get("gfs_uploaded_count", 0),
+                "gfs_verified_count": task.get("gfs_verified_count", 0),
                 "params_summary": task.get("params_summary") or task_params_summary(task.get("params", {})),
             }
 
@@ -3515,7 +5054,7 @@ def generate_viz():
         "ref_lat": lat, "ref_lon": lon,
     })
 
-    if not wrfout_dir.exists() or not any(wrfout_dir.glob("wrfout_d02_*")):
+    if not wrfout_dir.exists() or not any(wrfout_dir.glob("wrfout_d0*_*")):
         return jsonify({"error": "本地不存在 wrfout 结果文件"}), 404
 
     try:
@@ -3523,8 +5062,7 @@ def generate_viz():
         end_dt = datetime(int(end[:4]), int(end[4:6]), int(end[6:8]), 0)
         run_viz_export(viz_name, start_dt=start_dt, end_dt=end_dt, wrfout_dir=str(wrfout_dir),
                        ref_lat=lat, ref_lon=lon)
-        _delete_wrfout(wrfout_dir)
-        return jsonify({"status": "ok", "view_url": f"/visualize/{viz_name}"})
+        return jsonify({"status": "ok", "view_url": f"/visualize/{viz_name}", "wrfout_dir": str(wrfout_dir)})
     except Exception as e:
         return jsonify({"error": f"可视化生成失败: {e}"}), 500
 
@@ -3548,7 +5086,7 @@ if __name__ == "__main__":
 
     webbrowser.open(f"http://localhost:{port}")
 
-    # 启动后自动扫描本地 wrfout 文件，生成可视化并删除原始数据
+    # 启动后自动扫描本地 wrfout 文件并生成可视化；原始输出始终保留。
     def _auto_generate_viz():
         from datetime import timedelta
         try:
@@ -3572,10 +5110,7 @@ if __name__ == "__main__":
                     if default_link.is_symlink() or default_link.exists():
                         default_link.unlink()
                     os.symlink(viz_name, str(default_link))
-                    # 删除原始 wrfout 文件
-                    for f in root_wrfout:
-                        f.unlink()
-                    print(f"  [后台] ✓ 默认数据处理完成")
+                    print(f"  [后台] ✓ 默认数据处理完成，wrfout 已保留: {WRFOUT_DIR}")
                     count += 1
                 except Exception as e:
                     print(f"  [后台] ✗ 默认数据处理失败: {e}")
@@ -3603,15 +5138,13 @@ if __name__ == "__main__":
 
                 if find_existing_viz(viz_name):
                     print(f"  [后台] 跳过 {viz_name}（可视化已存在）")
-                    _delete_wrfout(d)
                     continue
 
                 print(f"  [后台] 生成 {viz_name} 的可视化...")
                 try:
                     run_viz_export(viz_name, start_dt=s_dt, end_dt=e_dt,
                                    wrfout_dir=str(d), ref_lat=lat, ref_lon=lon)
-                    _delete_wrfout(d)
-                    print(f"  [后台] ✓ {viz_name} 可视化已生成")
+                    print(f"  [后台] ✓ {viz_name} 可视化已生成，wrfout 已保留: {d}")
                     count += 1
                 except Exception as e:
                     print(f"  [后台] ✗ {viz_name} 可视化生成失败: {e}")

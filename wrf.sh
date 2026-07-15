@@ -21,7 +21,19 @@ NC='\033[0m' # No Color
 #===============================================================================
 # 基础路径配置
 #===============================================================================
-export USER_HOME="/share/home/xiajingming/xjm_shaoyongjin"
+WRF_RUNTIME="${WRF_RUNTIME:-hpc}"
+if [ "$WRF_RUNTIME" = "macos" ]; then
+    export USER_HOME="${USER_HOME:-$HOME}"
+    export WORK_DIR="${WORK_DIR:-${USER_HOME}/wrf-macos/work}"
+    export ERA5_DATA_DIR="${ERA5_DATA_DIR:-${USER_HOME}/Data/ERA5}"
+    export ERA5_SOURCE_DIR="${ERA5_SOURCE_DIR:-}"
+    export GEOG_DATA_PATH="${GEOG_DATA_PATH:-${USER_HOME}/wrf-macos/WPS_GEOG}"
+    export WPS_INSTALL_DIR="${WPS_INSTALL_DIR:-${USER_HOME}/wrf-macos/install/WPS-4.7.0}"
+    export WPS_RUNTIME_DIR="${WPS_RUNTIME_DIR:-${USER_HOME}/wrf-macos/src/WPS-4.7.0}"
+    export WRF_INSTALL_DIR="${WRF_INSTALL_DIR:-${USER_HOME}/wrf-macos/install/WRF-4.8.0}"
+    export WRF_ENV_DIR="${WRF_ENV_DIR:-${USER_HOME}/wrf-macos/env}"
+else
+    export USER_HOME="/share/home/xiajingming/xjm_shaoyongjin"
 
 # 数据与模型目录
 export ERA5_DATA_DIR="${USER_HOME}/Data/ERA5"           # ERA5数据目录
@@ -35,6 +47,7 @@ export GEOG_DATA_PATH="/share/data/WPS_GEOG"           # 地理静态数据
 # 模型源文件夹名称
 WPS_SOURCE_DIR="${MODEL_DIR}/WPSV4.2"
 WRF_SOURCE_DIR="${MODEL_DIR}/WRFV4.5.2"
+fi
 
 #===============================================================================
 # 时间配置 - 交互式输入（支持通过环境变量 WRF_NONINTERACTIVE=true 跳过交互）
@@ -138,6 +151,28 @@ check_status() {
     else
         log_info "$1 - 成功"
         return 0
+    fi
+}
+
+load_runtime_environment() {
+    if [ "$WRF_RUNTIME" = "macos" ]; then
+        if [ ! -x "${WRF_ENV_DIR}/bin/mpirun" ]; then
+            log_error "未找到 macOS WRF 运行环境: ${WRF_ENV_DIR}"
+            exit 1
+        fi
+        export PATH="${WRF_ENV_DIR}/bin:${PATH}"
+        export DYLD_FALLBACK_LIBRARY_PATH="${WRF_ENV_DIR}/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+        # WRF 随附的 RRTMG 查找表是大端序 Fortran 非格式化记录；
+        # Apple Silicon 上的 gfortran 默认小端读取会在辐射初始化时误报 EOF。
+        export GFORTRAN_CONVERT_UNIT="${GFORTRAN_CONVERT_UNIT:-big_endian}"
+        export SDKROOT="${SDKROOT:-$(xcrun --show-sdk-path)}"
+        return
+    fi
+    if command -v module &> /dev/null; then
+        module purge
+        module load intel hdf5 netcdf jasper libpng zlib openmpi/4.1.4
+    else
+        log_warn "module命令不可用，请手动加载环境变量"
     fi
 }
 
@@ -262,6 +297,36 @@ csv_nested_flags() {
     echo "$out"
 }
 
+select_safe_mpi_processes() {
+    local requested="$1"
+    local max_dom="${WRF_MAX_DOM:-1}"
+    local min_e_we=999999 min_e_sn=999999
+    local lvl e_we e_sn
+    for lvl in $(seq 1 "$max_dom"); do
+        e_we=$(domain_value "WRF_E_WE" "$lvl" 100)
+        e_sn=$(domain_value "WRF_E_SN" "$lvl" 80)
+        [ "$e_we" -lt "$min_e_we" ] && min_e_we="$e_we"
+        [ "$e_sn" -lt "$min_e_sn" ] && min_e_sn="$e_sn"
+    done
+
+    if [ "$requested" -le 1 ]; then
+        echo 1
+        return
+    fi
+
+    # WRF 的二维域分解在每个方向至少需要 10 个格点。使用请求进程数的
+    # 平方根作为保守分解尺度；不满足时退回单进程，避免 MPI_ABORT。
+    local side=1
+    while [ $((side * side)) -lt "$requested" ]; do side=$((side + 1)); done
+    local required=$((10 * side))
+    if [ "$min_e_we" -lt "$required" ] || [ "$min_e_sn" -lt "$required" ]; then
+        log_warn "最小嵌套域为 ${min_e_we}×${min_e_sn}，不足以安全使用 ${requested} 个MPI进程（至少需 ${required}×${required}）；自动降为 1" >&2
+        echo 1
+        return
+    fi
+    echo "$requested"
+}
+
 load_task_config() {
     if [ -z "${WRF_TASK_CONFIG:-}" ] || [ ! -f "${WRF_TASK_CONFIG}" ]; then
         return 0
@@ -320,6 +385,22 @@ mapping = {
 }
 for key, env in mapping.items():
     emit(env, phys.get(key))
+if cfg.get("data_source", "era5") == "gfs":
+    # 标准 GFS Vtable 的 met_em 垂直维度为 34；即使旧任务配置残留了
+    # ERA5 的 38，也必须在运行前纠正，否则 real.exe 会拒绝初始化。
+    emit("WRF_NUM_METGRID_LEVELS", 34)
+gfs = cfg.get("gfs_cache", {})
+emit("WRF_GFS_DATE", gfs.get("gfs_cycle_date") or gfs.get("cycle_date"))
+emit("WRF_GFS_HOUR", gfs.get("gfs_cycle_hour") or gfs.get("cycle_hour"))
+if gfs.get("gfs_forecast_hours") or gfs.get("forecast_hours"):
+    hours = gfs.get("gfs_forecast_hours") or gfs.get("forecast_hours")
+    emit("WRF_GFS_FORECAST_HOURS", " ".join(f"{int(h):03d}" for h in hours))
+emit("WRF_GFS_CACHE_MODE", gfs.get("mode"))
+emit("WRF_GFS_FILE_INTERVAL_HOURS", gfs.get("gfs_file_interval_hours"))
+assim = cfg.get("assimilation", {})
+emit("WRF_ASSIMILATION_SCHEME", assim.get("scheme"))
+for key, value in (assim.get("params") or {}).items():
+    emit(f"WRF_ASSIM_{key.upper()}", value)
 for idx, domain in enumerate(cfg.get("domains", []), 1):
     suffix = f"D{idx:02d}"
     emit(f"WRF_DX_{suffix}", domain.get("dx"))
@@ -353,10 +434,15 @@ write_stage() {
     local status="$2"
     local message="${3:-}"
     local file
+    local record
     file=$(stage_status_file)
     mkdir -p "$(dirname "$file")" 2>/dev/null || true
-    printf '{"time":"%s","stage":"%s","status":"%s","message":"%s"}\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S')" "$stage" "$status" "$(echo "$message" | sed 's/"/\\"/g')" >> "$file"
+    record=$(printf '{"time":"%s","stage":"%s","status":"%s","message":"%s"}' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$stage" "$status" "$(echo "$message" | sed 's/"/\\"/g')")
+    printf '%s\n' "$record" >> "$file"
+    # 本机任务没有远端轮询器；同时输出机器可读记录，供 Web 服务实时更新
+    # 与超算一致的页面阶段。远端仍以 stage_status 文件为权威来源。
+    printf '[stage-status] %s\n' "$record"
 }
 
 #===============================================================================
@@ -469,105 +555,130 @@ step1_data_preparation() {
 
 #===============================================================================
 # 步骤1b: GFS 数据准备 (当 WRF_DATA_SOURCE=gfs 时替代 step1)
-# 从 NOMADS 下载 GFS 0.25° 全球分析/预报数据，并按 cycle/fhour 复用
+# 检查本机缓存的 GFS 0.25° 全球分析/预报数据，并按 cycle/fhour 复用
 #===============================================================================
 step1_gfs_data_preparation() {
-    log_step "步骤1 (GFS): 从 NOMADS 下载 GFS 分析/预报数据"
+    log_step "步骤1 (GFS): 检查本机缓存的 GFS 分析/预报数据"
 
-    local gfs_root="${USER_HOME}/Data/GFS"
-
-    # 确定 GFS cycle (取开始时间之前最近的 00/06/12/18Z)
-    local sim_year=${START_YEAR}
-    local sim_month=${START_MONTH}
-    local sim_day=${START_DAY}
-    local sim_hour=${START_HOUR}
-
-    # GFS cycle 每天 4 个: 00, 06, 12, 18
-    local cycle_hours=(00 06 12 18)
-    local gfs_hour="00"
-    for ch in 18 12 06 00; do
-        if [ "${sim_hour}" -ge "${ch}" ]; then
-            gfs_hour="${ch}"
-            break
-        fi
-    done
-    # 格式化 cycle 为 2 位，不足 2 位前面补 0
+    local gfs_root="${WRF_GFS_CACHE_ROOT:-${USER_HOME}/Data/GFS}"
+    local gfs_date="${WRF_GFS_DATE:-}"
+    local gfs_hour="${WRF_GFS_HOUR:-}"
+    local forecast_hours="${WRF_GFS_FORECAST_HOURS:-}"
+    if [ -z "$gfs_date" ] || [ -z "$gfs_hour" ] || [ -z "$forecast_hours" ]; then
+        log_error "缺少 Web 端选择的 GFS cycle/forecast hour 信息"
+        write_stage "failed" "error" "GFS forecast hour 未导出"
+        exit 1
+    fi
     gfs_hour=$(fmt2 "$gfs_hour")
-    local gfs_date="${sim_year}${sim_month}${sim_day}"
 
     log_info "GFS Cycle: ${gfs_date}/${gfs_hour}Z"
     local gfs_dir="${gfs_root}/${gfs_date}${gfs_hour}"
-    mkdir -p "$gfs_dir"
-
-    # 计算需要的 forecast hours (从开始到结束)
-    # 安全回退：若 epoch 计算失败则按天数估算
-    local total_hours
-    if [ -n "${START_EPOCH}" ] && [ -n "${END_EPOCH}" ] && [ "${START_EPOCH}" != "0" ] && [ "${END_EPOCH}" != "0" ]; then
-        total_hours=$(( (END_EPOCH - START_EPOCH) / 3600 ))
-    else
-        # 回退：按日期天数估算
-        total_hours=$(( (END_YEAR - START_YEAR) * 365 * 24 + (END_MONTH - START_MONTH) * 30 * 24 + (END_DAY - START_DAY) * 24 + (END_HOUR - START_HOUR) ))
-    fi
-    if [ "${total_hours}" -lt 0 ]; then total_hours=$((total_hours + 24)); fi
-    # 分析场(f000) + 每 3 小时预报
-    local max_fhour=$(( total_hours + 6 ))  # 多下一些做缓冲
 
     log_info "GFS缓存目录: ${gfs_dir}"
-    log_info "下载完整全球GFS文件，WPS按任务经纬度和嵌套域处理区域"
+    if [ "${WRF_RUNTIME:-hpc}" = "macos" ]; then
+        log_info "GFS 数据由 Web 服务下载并保存在本机缓存；本机运行不会上传任何 GFS 文件"
+    else
+        log_info "GFS 数据由 Web 服务准备到超算缓存；超算端不会联网下载"
+    fi
+    log_info "需要的 forecast hours: ${forecast_hours}"
+    log_info "GFS缓存模式: ${WRF_GFS_CACHE_MODE:-global_cycle_fhour}"
 
-    # 下载 GFS 数据 (完整全球文件，按 cycle/fhour 复用)
-    local downloaded=0
+    if [ ! -d "$gfs_dir" ]; then
+        log_error "GFS缓存目录不存在: ${gfs_dir}"
+        log_error "请先由 Web 服务下载并校验完整 GFS 文件到该缓存目录"
+        write_stage "failed" "error" "GFS缓存目录不存在: ${gfs_dir}"
+        exit 1
+    fi
+
+    local manifest="${gfs_dir}/manifest.json"
+    if [ -f "$manifest" ]; then
+        log_info "发现 manifest.json，将校验文件大小和 SHA256"
+    else
+        log_warn "未发现 manifest.json，仅校验文件存在且非空"
+    fi
+    local manifest_py=""
+    if command -v python3 >/dev/null 2>&1; then
+        manifest_py=python3
+    elif command -v python >/dev/null 2>&1; then
+        manifest_py=python
+    fi
+
+    # 检查 GFS 数据 (完整全球文件，按 cycle/fhour 复用)
+    local ready=0
     local missing=0
-    for fhour in $(seq 0 3 ${max_fhour}); do
-        local fh=$(printf "%03d" $fhour)
+    for fh in ${forecast_hours}; do
+        fh=$(printf "%03d" "$((10#$fh))")
         local outfile="${gfs_dir}/gfs.t${gfs_hour}z.pgrb2.0p25.f${fh}"
         if [ -f "$outfile" ] && [ -s "$outfile" ]; then
-            log_info "  复用缓存: f${fh}"
-            ((downloaded++))
+            local fsize
+            # macOS 的 wc 输出带前导空格；须去除空白后再与 JSON 数字比较。
+            fsize=$(wc -c < "$outfile" 2>/dev/null | tr -d '[:space:]')
+            fsize=${fsize:-?}
+            if [ -f "$manifest" ]; then
+                if [ -z "$manifest_py" ]; then
+                    log_error "  无法校验 manifest: 未找到 python/python3"
+                    missing=$((missing + 1))
+                    continue
+                fi
+                local expected_size expected_sha actual_sha
+                expected_size=$("$manifest_py" - "$manifest" "$(basename "$outfile")" <<'PY'
+import json, sys
+manifest, name = sys.argv[1], sys.argv[2]
+with open(manifest, encoding="utf-8") as fh:
+    data = json.load(fh)
+for item in data.get("files", []):
+    if item.get("name") == name:
+        print(item.get("size", ""))
+        break
+PY
+)
+                expected_sha=$("$manifest_py" - "$manifest" "$(basename "$outfile")" <<'PY'
+import json, sys
+manifest, name = sys.argv[1], sys.argv[2]
+with open(manifest, encoding="utf-8") as fh:
+    data = json.load(fh)
+for item in data.get("files", []):
+    if item.get("name") == name:
+        print(item.get("sha256", ""))
+        break
+PY
+)
+                if [ -z "$expected_size" ] || [ -z "$expected_sha" ]; then
+                    log_error "  manifest 缺少文件记录: $(basename "$outfile")"
+                    missing=$((missing + 1))
+                    continue
+                fi
+                if [ "$fsize" != "$expected_size" ]; then
+                    log_error "  文件大小不一致: f${fh} (${fsize}/${expected_size} bytes)"
+                    missing=$((missing + 1))
+                    continue
+                fi
+                if command -v sha256sum >/dev/null 2>&1; then
+                    actual_sha=$(sha256sum "$outfile" | awk '{print $1}')
+                else
+                    actual_sha=$(shasum -a 256 "$outfile" | awk '{print $1}')
+                fi
+                if [ "$actual_sha" != "$expected_sha" ]; then
+                    log_error "  SHA256 不一致: f${fh} (${actual_sha} != ${expected_sha})"
+                    missing=$((missing + 1))
+                    continue
+                fi
+            fi
+            log_info "  缓存校验通过: f${fh} (${fsize} bytes)"
+            ready=$((ready + 1))
             continue
         fi
-        log_info "  下载: f${fh} ..."
-        local file_name="gfs.t${gfs_hour}z.pgrb2.0p25.f${fh}"
-        local urls=(
-            "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/gfs.${gfs_date}/${gfs_hour}/atmos/${file_name}"
-            "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/v16.3/gfs.${gfs_date}/${gfs_hour}/atmos/${file_name}"
-        )
-        local ok=0
-        for url in "${urls[@]}"; do
-            log_info "    检查: ${url}"
-            if ! wget -q --spider --timeout=30 --tries=1 "$url" 2>/dev/null; then
-                log_warn "    URL不可用，尝试下一个源"
-                continue
-            fi
-            log_info "    下载源: ${url}"
-            if wget -c --tries=3 --timeout=60 --read-timeout=300 -O "$outfile" "$url" 2>/dev/null; then
-                if [ -s "$outfile" ]; then
-                    log_info "    ✓ f${fh} ($(du -h "$outfile" | cut -f1))"
-                    ((downloaded++))
-                    ok=1
-                    break
-                fi
-                log_warn "    f${fh} 下载后文件为空，尝试下一个源"
-            fi
-            log_warn "    当前源下载失败，尝试下一个源"
-        done
-        if [ "$ok" -ne 1 ]; then
-            log_error "    ✗ f${fh} 下载失败"
-            rm -f "$outfile"
-            ((missing++))
-        fi
+        log_error "  缺少 forecast hour: f${fh} (${outfile})"
+        missing=$((missing + 1))
     done
 
     if [ "$missing" -gt 0 ]; then
         log_error "GFS 数据不完整: 缺少 ${missing} 个必需 forecast hour"
+        write_stage "failed" "error" "GFS 数据不完整: 缺少 ${missing} 个必需 forecast hour"
         exit 1
     fi
 
-    log_info "GFS 数据准备完成: 共 ${downloaded} 个文件 → ${gfs_dir}/"
-
-    # 链接到当前工作目录
-    ln -sf ${gfs_dir}/gfs.t${gfs_hour}z.pgrb2.0p25.f* . 2>/dev/null
-    log_info "GFS 文件已链接到当前工作目录"
+    log_info "GFS 数据准备完成: 共 ${ready} 个文件 → ${gfs_dir}/"
 }
 
 #===============================================================================
@@ -577,25 +688,9 @@ step1_gfs_data_preparation() {
 step2_environment_setup() {
     log_step "步骤2: 环境搭建 - 加载环境、创建工作目录、复制模型源码"
 
-    # 1. 先加载环境模块
-    log_info "加载编译和运行环境模块..."
-    if command -v module &> /dev/null; then
-        log_info "模块系统可用，开始加载环境..."
-        module purge
-        module load intel
-        module load hdf5
-        module load netcdf
-        module load jasper
-        module load libpng
-        module load zlib
-        module load openmpi/4.1.4
-        check_status "加载环境模块" || exit 1
-        log_info "当前已加载的模块:"
-        module list
-    else
-        log_warn "module命令不可用，请手动加载环境变量"
-        log_info "需要加载: intel, hdf5, netcdf, jasper, libpng, zlib, openmpi/4.1.4"
-    fi
+    # 1. 加载运行环境
+    log_info "加载编译和运行环境..."
+    load_runtime_environment
 
     # 2. 创建带时间特征命名的工作目录
     local wps_work_dir="${WORK_DIR}/WPS_${TASK_TAG}"
@@ -615,9 +710,20 @@ step2_environment_setup() {
     mkdir -p ${LOGS_DIR}
     check_status "创建工作目录" || exit 1
 
-    # 3. 检查并复制WPS源码
-    log_info "复制WPS模型文件..."
-    if [ -d "${WPS_SOURCE_DIR}" ]; then
+    # 3. 准备 WPS 运行表
+    log_info "准备WPS模型文件..."
+    if [ "$WRF_RUNTIME" = "macos" ]; then
+        if [ ! -d "${WPS_RUNTIME_DIR}" ] || [ ! -x "${WPS_INSTALL_DIR}/bin/geogrid" ]; then
+            log_error "macOS WPS 安装不完整: ${WPS_RUNTIME_DIR} / ${WPS_INSTALL_DIR}"
+            exit 1
+        fi
+        cp -R "${WPS_RUNTIME_DIR}/geogrid" "${WPS_RUNTIME_DIR}/ungrib" \
+              "${WPS_RUNTIME_DIR}/metgrid" "${WPS_WORK_DIR}/"
+        ln -sf "${WPS_INSTALL_DIR}/bin/geogrid" "${WPS_WORK_DIR}/geogrid.exe"
+        ln -sf "${WPS_INSTALL_DIR}/bin/ungrib" "${WPS_WORK_DIR}/ungrib.exe"
+        ln -sf "${WPS_INSTALL_DIR}/bin/metgrid" "${WPS_WORK_DIR}/metgrid.exe"
+        ln -sf "${WPS_INSTALL_DIR}/bin/link_grib.csh" "${WPS_WORK_DIR}/link_grib.csh"
+    elif [ -d "${WPS_SOURCE_DIR}" ]; then
         cp -r ${WPS_SOURCE_DIR}/* ${WPS_WORK_DIR}/
         check_status "复制WPS文件 (${WPS_SOURCE_DIR} → ${WPS_WORK_DIR})" || exit 1
         log_info "WPS源码文件列表:"
@@ -628,9 +734,17 @@ step2_environment_setup() {
         exit 1
     fi
 
-    # 4. 检查并复制WRF源码
-    log_info "复制WRF模型文件..."
-    if [ -d "${WRF_SOURCE_DIR}" ]; then
+    # 4. 准备 WRF 运行表
+    log_info "准备WRF模型文件..."
+    if [ "$WRF_RUNTIME" = "macos" ]; then
+        if [ ! -d "${WRF_INSTALL_DIR}/run" ] || [ ! -x "${WRF_INSTALL_DIR}/bin/real" ]; then
+            log_error "macOS WRF 安装不完整: ${WRF_INSTALL_DIR}"
+            exit 1
+        fi
+        cp -R "${WRF_INSTALL_DIR}/run/." "${WRF_WORK_DIR}/run/"
+        ln -sf "${WRF_INSTALL_DIR}/bin/real" "${WRF_WORK_DIR}/run/real.exe"
+        ln -sf "${WRF_INSTALL_DIR}/bin/wrf" "${WRF_WORK_DIR}/run/wrf.exe"
+    elif [ -d "${WRF_SOURCE_DIR}" ]; then
         cp -r ${WRF_SOURCE_DIR}/* ${WRF_WORK_DIR}/
         check_status "复制WRF文件 (${WRF_SOURCE_DIR} → ${WRF_WORK_DIR})" || exit 1
         log_info "WRF源码文件列表:"
@@ -670,16 +784,18 @@ step2_environment_setup() {
 step3_wps_processing() {
     log_step "步骤3: WPS处理 - 运行geogrid、ungrib、metgrid"
 
-    # 加载环境模块
-    log_info "加载环境模块..."
-    module purge
-    module load intel
-    module load hdf5
-    module load netcdf
-    module load jasper
-    module load libpng
-    module load zlib
-    module load openmpi/4.1.4
+    log_info "加载运行环境..."
+    load_runtime_environment
+
+    local geog_topo_dir="topo_gmted2010_30s"
+    if [ "${WRF_GEOG_DATA_RES:-default}" = "lowres" ]; then
+        geog_topo_dir="topo_gmted2010_5m"
+    fi
+    if [ "$WRF_RUNTIME" = "macos" ] && [ ! -f "${GEOG_DATA_PATH}/${geog_topo_dir}/index" ]; then
+        log_error "WPS 静态地理数据不完整: 缺少 ${GEOG_DATA_PATH}/${geog_topo_dir}/index"
+        log_error "请安装官方 mandatory static data，或将完整 WPS_GEOG 路径设置为 GEOG_DATA_PATH"
+        exit 1
+    fi
 
     cd ${WPS_WORK_DIR}
     log_info "当前工作目录: $(pwd)"
@@ -695,7 +811,9 @@ step3_wps_processing() {
     WPS_J_STARTS=$(csv_parent_starts j)
     WPS_E_WE=$(csv_join_domains WRF_E_WE 100)
     WPS_E_SN=$(csv_join_domains WRF_E_SN 80)
-    WPS_GEOG_RES=$(csv_repeat "'default'")
+    WPS_GEOG_RES=$(csv_repeat "'${WRF_GEOG_DATA_RES:-default}'")
+    WRF_GFS_FILE_INTERVAL_HOURS=${WRF_GFS_FILE_INTERVAL_HOURS:-6}
+    WRF_INTERVAL_SECONDS=$((10#$WRF_GFS_FILE_INTERVAL_HOURS * 3600))
     log_info "嵌套层数: ${max_dom}, parent_grid_ratio: ${WPS_GRID_RATIOS}"
 
     # 3.1 创建namelist.wps配置文件
@@ -706,7 +824,7 @@ step3_wps_processing() {
  max_dom              = ${max_dom}
  start_date           = ${WPS_START_DATES}
  end_date             = ${WPS_END_DATES}
- interval_seconds     = 21600
+ interval_seconds     = ${WRF_INTERVAL_SECONDS}
  io_form_geogrid      = 2
  debug_level          = 0
 /
@@ -751,25 +869,29 @@ WPS_EOF
     local link_count=0
     if [ "${WRF_DATA_SOURCE:-era5}" = "gfs" ]; then
         log_info "链接GFS缓存数据..."
-        local sim_hour=${START_HOUR}
-        local gfs_hour="00"
-        for ch in 18 12 06 00; do
-            if [ "${sim_hour}" -ge "${ch}" ]; then
-                gfs_hour="${ch}"
-                break
-            fi
-        done
+        local gfs_date="${WRF_GFS_DATE:-}"
+        local gfs_hour="${WRF_GFS_HOUR:-}"
+        local forecast_hours="${WRF_GFS_FORECAST_HOURS:-}"
+        if [ -z "$gfs_date" ] || [ -z "$gfs_hour" ] || [ -z "$forecast_hours" ]; then
+            log_error "缺少 Web 端选择的 GFS cycle/forecast hour 信息"
+            exit 1
+        fi
         gfs_hour=$(fmt2 "$gfs_hour")
-        local gfs_date="${START_YEAR}${START_MONTH}${START_DAY}"
-        local gfs_dir="${USER_HOME}/Data/GFS/${gfs_date}${gfs_hour}"
+        local gfs_root="${WRF_GFS_CACHE_ROOT:-${USER_HOME}/Data/GFS}"
+        local gfs_dir="${gfs_root}/${gfs_date}${gfs_hour}"
         if [ ! -d "$gfs_dir" ]; then
             log_error "GFS缓存目录不存在: ${gfs_dir}"
             exit 1
         fi
-        for file in "${gfs_dir}"/gfs.t${gfs_hour}z.pgrb2.0p25.f*; do
+        for fh in ${forecast_hours}; do
+            fh=$(printf "%03d" "$((10#$fh))")
+            local file="${gfs_dir}/gfs.t${gfs_hour}z.pgrb2.0p25.f${fh}"
             if [ -f "$file" ]; then
                 ln -sf "$file" "$(basename "$file")"
                 link_count=$((link_count + 1))
+            else
+                log_error "GFS缓存文件不存在: ${file}"
+                exit 1
             fi
         done
         log_info "共链接 ${link_count} 个GFS文件"
@@ -878,15 +1000,25 @@ WPS_EOF
     log_info "GRIBFILE链接:"
     ls -lh GRIBFILE.* 2>/dev/null | head -10
 
-    # 3.5 运行geogrid.exe
+    # 3.5 运行geogrid.exe。tee 将实时日志转发给本机 Web 任务页；pipefail
+    # 会保留可执行程序的真实退出状态。
     log_info "运行geogrid.exe (地理数据插值)..."
     if [ -f "./geogrid.exe" ]; then
-        ./geogrid.exe > geogrid.log 2>&1
+        ./geogrid.exe 2>&1 | tee geogrid.log
         check_status "geogrid.exe执行" || {
             log_error "geogrid.exe执行失败，查看日志:"
             tail -20 geogrid.log
             exit 1
         }
+        for lvl in $(seq 1 "$max_dom"); do
+            local geo_file
+            geo_file=$(printf "geo_em.d%02d.nc" "$lvl")
+            if [ ! -f "$geo_file" ]; then
+                log_error "geogrid.exe 未生成 ${geo_file}，查看日志:"
+                tail -30 geogrid.log
+                exit 1
+            fi
+        done
         log_info "geogrid输出保存至: geogrid.log"
     else
         log_error "geogrid.exe不存在，请先编译WPS"
@@ -896,7 +1028,7 @@ WPS_EOF
     # 3.6 运行ungrib.exe
     log_info "运行ungrib.exe (解码GRIB数据)..."
     if [ -f "./ungrib.exe" ]; then
-        ./ungrib.exe > ungrib.log 2>&1
+        ./ungrib.exe 2>&1 | tee ungrib.log
         check_status "ungrib.exe执行" || {
             log_error "ungrib.exe执行失败，查看日志:"
             tail -20 ungrib.log
@@ -911,12 +1043,21 @@ WPS_EOF
     # 3.7 运行metgrid.exe
     log_info "运行metgrid.exe (气象数据插值)..."
     if [ -f "./metgrid.exe" ]; then
-        ./metgrid.exe > metgrid.log 2>&1
+        ./metgrid.exe 2>&1 | tee metgrid.log
         check_status "metgrid.exe执行" || {
             log_error "metgrid.exe执行失败，查看日志:"
             tail -20 metgrid.log
             exit 1
         }
+        for lvl in $(seq 1 "$max_dom"); do
+            local met_file
+            met_file=$(printf "met_em.d%02d.*" "$lvl")
+            if ! compgen -G "$met_file" >/dev/null; then
+                log_error "metgrid.exe 未生成 D0${lvl} 的 met_em 文件，查看日志:"
+                tail -30 metgrid.log
+                exit 1
+            fi
+        done
         log_info "metgrid输出保存至: metgrid.log"
     else
         log_error "metgrid.exe不存在，请先编译WPS"
@@ -943,32 +1084,26 @@ WPS_EOF
 step4_wrf_running() {
     log_step "步骤4: WRF运行 - 运行real.exe和wrf.exe"
 
-    # 加载环境模块
-    log_info "加载环境模块..."
-    module purge
-    module load intel
-    module load hdf5
-    module load netcdf
-    module load jasper
-    module load libpng
-    module load zlib
-    module load openmpi/4.1.4
+    log_info "加载运行环境..."
+    load_runtime_environment
 
     cd ${WRF_WORK_DIR}/run
     log_info "当前工作目录: $(pwd)"
 
-    local max_dom=${WRF_MAX_DOM:-2}
+    local max_dom=${WRF_MAX_DOM:-1}
     local WRF_GRID_RATIOS
     WRF_GRID_RATIOS=$(csv_grid_ratios)
-    for lvl in $(seq 2 "$max_dom"); do
-        local parent_dx child_dx
-        parent_dx=$(domain_value "WRF_DX" $((lvl - 1)) 27000)
-        child_dx=$(domain_value "WRF_DX" "$lvl" 9000)
-        if [ "$child_dx" -le 0 ] || [ $(( parent_dx % child_dx )) -ne 0 ]; then
-            log_error "无效嵌套分辨率: D0$((lvl - 1))=${parent_dx}m, D0${lvl}=${child_dx}m"
-            exit 1
-        fi
-    done
+    if [ "$max_dom" -gt 1 ]; then
+        for lvl in $(seq 2 "$max_dom"); do
+            local parent_dx child_dx
+            parent_dx=$(domain_value "WRF_DX" $((lvl - 1)) 27000)
+            child_dx=$(domain_value "WRF_DX" "$lvl" 9000)
+            if [ "$child_dx" -le 0 ] || [ $(( parent_dx % child_dx )) -ne 0 ]; then
+                log_error "无效嵌套分辨率: D0$((lvl - 1))=${parent_dx}m, D0${lvl}=${child_dx}m"
+                exit 1
+            fi
+        done
+    fi
     log_info "WRF嵌套层数: ${max_dom}, parent_grid_ratio: ${WRF_GRID_RATIOS}"
 
     # 4.1 链接WPS生成的met_em文件
@@ -1041,6 +1176,20 @@ step4_wrf_running() {
     WRF_SURFACE=$(csv_repeat "${WRF_SF_SURFACE_PHYSICS:-2}")
     WRF_RADT=$(csv_repeat "${WRF_RADT:-5}")
     WRF_URBAN=$(csv_repeat "${WRF_SF_URBAN_PHYSICS:-0}")
+    WRF_GFS_FILE_INTERVAL_HOURS=${WRF_GFS_FILE_INTERVAL_HOURS:-6}
+    WRF_INTERVAL_SECONDS=$((10#$WRF_GFS_FILE_INTERVAL_HOURS * 3600))
+    WRF_ASSIMILATION_SCHEME=${WRF_ASSIMILATION_SCHEME:-off}
+    local WRF_GRID_FDDA WRF_FDDA_END_H WRF_GUV WRF_GT WRF_GQ
+    if [ "$WRF_ASSIMILATION_SCHEME" = "off" ]; then
+        WRF_GRID_FDDA=$(csv_repeat "0")
+        WRF_FDDA_END_H=$(csv_repeat "0")
+    else
+        WRF_GRID_FDDA=$(csv_repeat "${WRF_ASSIM_GRID_FDDA:-1}")
+        WRF_FDDA_END_H=$(csv_repeat "$((RUN_DAYS * 24 + RUN_HOURS))")
+    fi
+    WRF_GUV=$(csv_repeat "${WRF_ASSIM_GUV:-0.0}")
+    WRF_GT=$(csv_repeat "${WRF_ASSIM_GT:-0.0}")
+    WRF_GQ=$(csv_repeat "${WRF_ASSIM_GQ:-0.0}")
     cat > namelist.input << WRF_EOF
 &time_control
  run_days                            = ${RUN_DAYS},
@@ -1059,7 +1208,7 @@ step4_wrf_running() {
  end_hour                            = ${WRF_END_HOURS},
  end_minute                          = 00, 00,
  end_second                          = 00, 00,
- interval_seconds                    = 21600,
+ interval_seconds                    = ${WRF_INTERVAL_SECONDS},
  input_from_file                     = ${WRF_BOOL_TRUE},
  history_interval                    = ${WRF_HISTORY},
  frames_per_outfile                  = $(csv_repeat "1"),
@@ -1130,6 +1279,25 @@ step4_wrf_running() {
  nested                              = ${WRF_NESTED}
  /
 
+&fdda
+ grid_fdda                           = ${WRF_GRID_FDDA},
+ gfdda_inname                        = "wrffdda_d<domain>",
+ gfdda_end_h                         = ${WRF_FDDA_END_H},
+ gfdda_interval_m                    = $(csv_repeat "$((10#$WRF_GFS_FILE_INTERVAL_HOURS * 60))"),
+ fgdt                                = $(csv_repeat "0"),
+ if_no_pbl_nudging_uv                = $(csv_repeat "1"),
+ if_no_pbl_nudging_t                 = $(csv_repeat "1"),
+ if_no_pbl_nudging_q                 = $(csv_repeat "1"),
+ if_zfac_uv                          = $(csv_repeat "0"),
+ if_zfac_t                           = $(csv_repeat "0"),
+ if_zfac_q                           = $(csv_repeat "0"),
+ guv                                 = ${WRF_GUV},
+ gt                                  = ${WRF_GT},
+ gq                                  = ${WRF_GQ},
+ if_ramping                          = 0,
+ dtramp_min                          = 0.0
+ /
+
 &grib2
  /
 
@@ -1140,11 +1308,12 @@ step4_wrf_running() {
 WRF_EOF
     check_status "创建namelist.input" || exit 1
     log_info "namelist.input创建完成"
+    rm -f real.log wrf.log rsl.out.* rsl.error.* wrfinput_d0* wrfbdy_d01
 
     # 4.5 运行real.exe
     log_info "运行real.exe (生成初始和边界条件)..."
     if [ -f "./real.exe" ]; then
-        ./real.exe > real.log 2>&1
+        ./real.exe 2>&1 | tee real.log
         check_status "real.exe执行" || {
             log_error "real.exe执行失败，查看日志:"
             tail -20 real.log
@@ -1174,14 +1343,49 @@ WRF_EOF
 
     # 4.6 运行wrf.exe
     log_info "运行wrf.exe (开始数值模拟)..."
-    log_info "使用MPI并行，进程数: 4"
+    local requested_mpi_processes="${WRF_MPI_PROCESSES:-4}"
+    local mpi_processes
+    mpi_processes=$(select_safe_mpi_processes "$requested_mpi_processes")
+    log_info "使用MPI并行，进程数: ${mpi_processes}"
     if [ -f "./wrf.exe" ]; then
-        mpirun -np 4 ./wrf.exe > wrf.log 2>&1
-        check_status "wrf.exe执行" || {
+        # WRF 的逐步 Timing 与错误信息主要写入 rsl.error.0000，而非 stdout。
+        # 使用有限的增量轮询转发日志。不要使用永久 tail -F 管道：杀掉外层
+        # 子 shell 后，tail/sed 仍可能持有 Web 服务的 stdout，导致模型已经完成
+        # 但后端永远等不到 EOF，无法进入 wrfout 归档和可视化阶段。
+        mpirun -np "${mpi_processes}" ./wrf.exe > wrf.log 2>&1 &
+        local wrf_pid=$!
+        (
+            local emitted_lines=0
+            while ! [ -f rsl.error.0000 ]; do
+                kill -0 "${wrf_pid}" 2>/dev/null || exit 0
+                sleep 1
+            done
+            while kill -0 "${wrf_pid}" 2>/dev/null; do
+                local current_lines
+                current_lines=$(wc -l < rsl.error.0000 2>/dev/null || echo 0)
+                if [ "${current_lines}" -gt "${emitted_lines}" ]; then
+                    sed -n "$((emitted_lines + 1)),${current_lines}p" rsl.error.0000 | sed -u 's/^/[wrf-rsl] /'
+                    emitted_lines=${current_lines}
+                fi
+                sleep 1
+            done
+            # mpirun 退出和最后一批日志落盘之间可能有极短延迟，退出前再补发一次。
+            sleep 1
+            local final_lines
+            final_lines=$(wc -l < rsl.error.0000 2>/dev/null || echo 0)
+            if [ "${final_lines}" -gt "${emitted_lines}" ]; then
+                sed -n "$((emitted_lines + 1)),${final_lines}p" rsl.error.0000 | sed -u 's/^/[wrf-rsl] /'
+            fi
+        ) &
+        local rsl_tail_pid=$!
+        local wrf_exit=0
+        wait "${wrf_pid}" || wrf_exit=$?
+        wait "${rsl_tail_pid}" 2>/dev/null || true
+        if [ "${wrf_exit}" -ne 0 ]; then
             log_error "wrf.exe执行失败，查看日志:"
             tail -30 wrf.log
             exit 1
-        }
+        fi
         log_info "wrf输出保存至: wrf.log"
     else
         log_error "wrf.exe不存在，请先编译WRF"
@@ -1293,11 +1497,13 @@ main() {
     echo -e "${NC}"
 
     # 保存完整日志
-    cp ${WPS_WORK_DIR}/*.log ${LOGS_DIR}/ 2>/dev/null
-    cp ${WRF_WORK_DIR}/run/*.log ${LOGS_DIR}/ 2>/dev/null
-    cp "${WORK_DIR}/stage_status_${TASK_TAG}.jsonl" "${LOGS_DIR}/" 2>/dev/null
-    cp "${WORK_DIR}/wrf_nohup_${TASK_TAG}.log" "${LOGS_DIR}/" 2>/dev/null
-    cp "${WORK_DIR}/wrf_run_${TASK_TAG}.log" "${LOGS_DIR}/" 2>/dev/null
+    # 日志归档仅为辅助信息。本机任务没有 nohup/wrf_run 日志时不能因 set -e
+    # 被误判为模型失败，否则会阻断后续 wrfout 归档和可视化。
+    cp ${WPS_WORK_DIR}/*.log ${LOGS_DIR}/ 2>/dev/null || true
+    cp ${WRF_WORK_DIR}/run/*.log ${LOGS_DIR}/ 2>/dev/null || true
+    cp "${WORK_DIR}/stage_status_${TASK_TAG}.jsonl" "${LOGS_DIR}/" 2>/dev/null || true
+    cp "${WORK_DIR}/wrf_nohup_${TASK_TAG}.log" "${LOGS_DIR}/" 2>/dev/null || true
+    cp "${WORK_DIR}/wrf_run_${TASK_TAG}.log" "${LOGS_DIR}/" 2>/dev/null || true
     log_info "所有日志已保存至: ${LOGS_DIR}/"
     write_stage "done" "done" "所有步骤成功完成"
 }
