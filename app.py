@@ -28,7 +28,7 @@ from werkzeug.exceptions import HTTPException
 BASE_DIR = Path(__file__).parent
 WRFOUT_DIR = BASE_DIR / "wrfoutdata"
 OUTPUT_DIR = BASE_DIR / "outdata"
-VIZ_SCRIPT = BASE_DIR / "wrfbaidumap.py"
+VIZ_SCRIPT = BASE_DIR / "wrfautosystemmap.py"
 WRF_CORE_SH = BASE_DIR / "wrf.sh"
 WRF_LOCAL_GFS_SH = BASE_DIR / "wrf_local_gfs.sh"
 WRF_HPC_ERA5_SH = BASE_DIR / "wrf_hpc_era5.sh"
@@ -2244,11 +2244,11 @@ def _domain_bounds(polygons):
 
 
 def run_viz_export(viz_dir_name, start_dt=None, end_dt=None, wrfout_dir=None, ref_lat=None, ref_lon=None, params=None):
-    """运行 wrfbaidumap.py 导出可视化数据为 JSON。
+    """运行 wrfautosystemmap.py 导出可视化数据为 JSON。
     可指定 start_dt / end_dt (datetime) 来只处理时间范围内的文件。
     wrfout_dir — 指定 wrfout 数据目录，默认为 WRFOUT_DIR。
     ref_lat / ref_lon — 记录原始参数到 params.json。"""
-    from wrfbaidumap import WRFVisualizer
+    from wrfautosystemmap import WRFVisualizer
 
     if wrfout_dir is None:
         wrfout_dir = WRFOUT_DIR
@@ -3284,7 +3284,7 @@ def gfs_cycle_candidates(params, lookback_hours=None):
 
 
 def gfs_url_available(url, timeout=15):
-    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "wrfbaidusystem/1.0"})
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "wrfautosystem/1.0"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return 200 <= response.status < 400
 
@@ -3293,7 +3293,7 @@ def download_gfs_file(url, tmp_path, timeout=120):
     """下载 GFS 文件；已有 .part 文件时优先用 HTTP Range 续传。"""
     tmp_path = Path(tmp_path)
     offset = tmp_path.stat().st_size if tmp_path.exists() else 0
-    headers = {"User-Agent": "wrfbaidusystem/1.0"}
+    headers = {"User-Agent": "wrfautosystem/1.0"}
     if offset:
         headers["Range"] = f"bytes={offset}-"
     request = urllib.request.Request(url, headers=headers)
@@ -4477,7 +4477,7 @@ def _apply_runtime_stage(task, stage_data):
 
 def find_color_schemes():
     """获取颜色方案配置（供模板使用）"""
-    from wrfbaidumap import WRFVisualizer
+    from wrfautosystemmap import WRFVisualizer
     v = WRFVisualizer()
     return v.color_schemes
 

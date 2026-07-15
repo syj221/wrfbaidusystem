@@ -2,7 +2,7 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/wrfbaidusystem.iml" filepath="$PROJECT_DIR$/.idea/wrfbaidusystem.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/wrfautosystem.iml" filepath="$PROJECT_DIR$/.idea/wrfautosystem.iml" />
     </modules>
   </component>
 </project>

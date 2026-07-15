@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-This repository is a Python/Flask WRF weather visualization system. `app.py` contains the Flask service, embedded web UI, task orchestration, domain validation, and HPC session handling. `wrfbaidumap.py` processes WRF output files and exports visualization data. `domain_utils.py` contains WRF nesting and domain constraint helpers. `wrf.sh` automates WRF runs on the HPC environment. Jinja templates live in `templates/`, tests live in `tests/`, generated visualization JSON is stored under `outdata/viz/`, and raw WRF output is expected in `wrfoutdata/`.
+This repository is a Python/Flask WRF weather visualization system. `app.py` contains the Flask service, embedded web UI, task orchestration, domain validation, and HPC session handling. `wrfautosystemmap.py` processes WRF output files and exports visualization data. `domain_utils.py` contains WRF nesting and domain constraint helpers. `wrf.sh` automates WRF runs on the HPC environment. Jinja templates live in `templates/`, tests live in `tests/`, generated visualization JSON is stored under `outdata/viz/`, and raw WRF output is expected in `wrfoutdata/`.
 
 ## Build, Test, and Development Commands
 Install runtime and test dependencies manually:
@@ -17,7 +17,7 @@ Skip startup visualization generation:
 `WRF_SKIP_AUTO_VIZ=1 python app.py`
 
 Generate visualization output from local WRF files:
-`python wrfbaidumap.py -i ./wrfoutdata -o ./outdata`
+`python wrfautosystemmap.py -i ./wrfoutdata -o ./outdata`
 
 Run all tests:
 `python -m pytest -v`
